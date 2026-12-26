@@ -157,8 +157,23 @@ def check_ollama_model_available(base_url: str, model_name: str) -> bool:
         return False
 
 
-def call_groq_api(api_key: str, model_name: str, system_prompt: str, user_prompt: str) -> str | None:
+_GROQ_COOLDOWN_UNTIL = 0.0
+
+
+def call_groq_api(
+    api_key: str,
+    model_name: str,
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    timeout: int = 12,
+    max_tokens: int = 600,
+) -> str | None:
     """Call Groq Cloud Chat Completions API securely using configured GROQ_MODEL."""
+    global _GROQ_COOLDOWN_UNTIL
+    import time
+    if time.monotonic() < _GROQ_COOLDOWN_UNTIL:
+        return None
     url = "https://api.groq.com/openai/v1/chat/completions"
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -170,11 +185,11 @@ def call_groq_api(api_key: str, model_name: str, system_prompt: str, user_prompt
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt}
         ],
-        "temperature": 0.3,
-        "max_tokens": 600
+        "temperature": 0.2,
+        "max_tokens": max_tokens
     }
     try:
-        resp = requests.post(url, headers=headers, json=payload, timeout=12)
+        resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
         if resp.status_code == 200:
             data = resp.json()
             choices = data.get("choices", [])
@@ -182,6 +197,9 @@ def call_groq_api(api_key: str, model_name: str, system_prompt: str, user_prompt
                 text = choices[0]["message"]["content"].strip()
                 if text:
                     return text
+        elif resp.status_code == 429:
+            _GROQ_COOLDOWN_UNTIL = time.monotonic() + 120.0
+            logger.warning(f"Groq API rate-limited (HTTP 429) for model '{model_name}'; falling back cleanly.")
         else:
             logger.warning(f"Groq API returned HTTP {resp.status_code} for model '{model_name}': {resp.text[:200]}")
     except Exception as err:
@@ -453,6 +471,26 @@ def generate_explanation(context: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_LLM_SCHEMA_CACHE_LOCK = None
+_LLM_SCHEMA_CACHE: dict[tuple, dict[str, dict[str, Any]]] = {}
+_MAX_LLM_SCHEMA_CACHE = 128
+
+
+def _cache_lock():
+    global _LLM_SCHEMA_CACHE_LOCK
+    if _LLM_SCHEMA_CACHE_LOCK is None:
+        import threading
+        _LLM_SCHEMA_CACHE_LOCK = threading.Lock()
+    return _LLM_SCHEMA_CACHE_LOCK
+
+
+def _norm_schema_col(name: Any) -> str:
+    s = str(name).strip()
+    s = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s)
+    s = re.sub(r"[^a-zA-Z0-9]+", "_", s).lower().strip("_")
+    return re.sub(r"_+", "_", s)
+
+
 def semantic_match_columns_llm(
     columns: list[str],
     concepts: list[str],
@@ -469,6 +507,12 @@ def semantic_match_columns_llm(
     valid_cols_set = set(columns)
     if not columns or not concepts:
         return {}
+
+    cache_key = ("semantic", tuple(str(c) for c in columns), tuple(str(x) for x in concepts))
+    with _cache_lock():
+        cached = _LLM_SCHEMA_CACHE.get(cache_key)
+        if cached is not None:
+            return {k: dict(v) for k, v in cached.items()}
         
     groq_key = _get_config_var("GROQ_API_KEY")
     groq_model = _get_config_var("GROQ_MODEL", "openai/gpt-oss-120b")
@@ -508,19 +552,25 @@ def semantic_match_columns_llm(
             json_match = re.search(r"\{[\s\S]*\}", raw_response)
             if json_match:
                 parsed = json.loads(json_match.group(0))
-                for concept, mapping in parsed.items():
-                    if isinstance(mapping, dict):
-                        col = mapping.get("column")
-                        conf = float(mapping.get("confidence", 0.0))
-                        if col in valid_cols_set and conf >= 0.5:
-                            results[concept] = {
-                                "column": col,
-                                "confidence": min(1.0, conf),
-                                "method": "llm_semantic",
-                            }
+                if isinstance(parsed, dict):
+                    for concept, mapping in parsed.items():
+                        if isinstance(mapping, dict):
+                            col = mapping.get("column")
+                            conf = float(mapping.get("confidence", 0.0))
+                            if col in valid_cols_set and conf >= 0.5:
+                                results[concept] = {
+                                    "column": col,
+                                    "confidence": min(1.0, conf),
+                                    "method": "llm_semantic",
+                                }
         except Exception as err:
             logger.warning(f"Failed to parse LLM semantic match response: {err}")
-            
+
+    with _cache_lock():
+        if len(_LLM_SCHEMA_CACHE) >= _MAX_LLM_SCHEMA_CACHE:
+            _LLM_SCHEMA_CACHE.pop(next(iter(_LLM_SCHEMA_CACHE)))
+        _LLM_SCHEMA_CACHE[cache_key] = {k: dict(v) for k, v in results.items()}
+
     return results
 
 
@@ -535,6 +585,7 @@ def classify_geographic_columns_llm(
     Guarantees:
     - Strictly constrained to input column names.
     - Identifies geographic level (state, province, region, city, country, aggregate_total).
+    - Explicitly tags non-geographic metrics with is_geographic=False instead of omitting them.
     - Reusable across any domain and dataset structure without hard-coding specific states or countries.
     """
     import json
@@ -543,106 +594,170 @@ def classify_geographic_columns_llm(
     if not columns:
         return {}
 
-    groq_key = _get_config_var("GROQ_API_KEY")
-    groq_model = _get_config_var("GROQ_MODEL", "openai/gpt-oss-120b")
-    ollama_url = _get_config_var("OLLAMA_BASE_URL", "http://localhost:11434")
-    ollama_model = _get_config_var("OLLAMA_MODEL", "qwen3:8b")
+    cache_key = ("geo_classify", tuple(str(c) for c in columns))
+    with _cache_lock():
+        cached = _LLM_SCHEMA_CACHE.get(cache_key)
+        if cached is not None:
+            return {k: dict(v) for k, v in cached.items()}
 
-    sys_prompt = (
-        "You are an expert geographical data engineer for time-series forecasting systems. "
-        "Your task is to analyze dataset column names and determine which represent geographic entities "
-        "(such as states, provinces, regions, districts, cities, countries, territories, or parent aggregate totals) "
-        "versus non-geographic parameters (metrics, dates, indices, temperatures, sensor readings, identifiers). "
-        "RULES:\n"
-        "1. You MUST only analyze columns from the provided AVAILABLE COLUMNS list.\n"
-        "2. Do NOT invent or alter column names.\n"
-        "3. Output ONLY a valid JSON object mapping each column to:\n"
-        "   {\"is_geographic\": true|false, \"geographic_level\": \"state\"|\"province\"|\"region\"|\"city\"|\"country\"|\"district\"|\"aggregate_total\"|\"none\", \"confidence\": <float_0_to_1>}.\n"
-        "4. Columns representing a summary or sum total across areas (e.g., Total, All, National, Overall) should have geographic_level=\"aggregate_total\"."
-    )
-
-    user_prompt = f"AVAILABLE COLUMNS IN DATASET:\n{json.dumps(columns)}\n\n"
-    if sample_data:
-        user_prompt += f"SAMPLE PREVIEW VALUES:\n{json.dumps(sample_data)}\n\n"
-    user_prompt += "Return JSON mapping of geographic classification:"
-
-    raw_response = None
-    if groq_key and groq_key.strip():
-        raw_response = call_groq_api(groq_key.strip(), groq_model, sys_prompt, user_prompt)
-
-    if not raw_response and check_ollama_model_available(ollama_url, ollama_model):
-        raw_response = call_ollama_api(ollama_url, ollama_model, sys_prompt, user_prompt)
-
-    results: dict[str, dict[str, Any]] = {}
-    if raw_response:
-        try:
-            json_match = re.search(r"\{[\s\S]*\}", raw_response)
-            if json_match:
-                parsed = json.loads(json_match.group(0))
-                for col_name, meta in parsed.items():
-                    if col_name in valid_cols_set and isinstance(meta, dict):
-                        is_geo = bool(meta.get("is_geographic", False))
-                        geo_lvl = str(meta.get("geographic_level", "none")).lower()
-                        conf = float(meta.get("confidence", 0.0))
-                        if is_geo and conf >= 0.5:
-                            results[col_name] = {
-                                "is_geographic": True,
-                                "geographic_level": geo_lvl,
-                                "confidence": min(1.0, conf),
-                                "method": "llm_semantic",
-                            }
-                if results:
-                    return results
-        except Exception as err:
-            logger.warning(f"Failed to parse LLM geographic classification response: {err}")
-
-    # Deterministic fallback classification using linguistic and semantic cues
     TOTAL_KEYWORDS = {"total", "sum", "all", "overall", "aggregate", "national", "grand_total", "all_india", "us_total", "world_total"}
     EXCLUDED_METRIC_KEYWORDS = {
-        "index", "id", "unnamed", "temp", "temperature", "humidity", "wind", "pressure", "rainfall",
-        "price", "cost", "date", "time", "hour", "day", "month", "year", "holiday", "promo", "discount",
-        "load_mw", "demand_mw", "sales", "revenue", "qty", "quantity", "units", "target"
+        "index", "id", "unnamed", "temp", "temperature", "humidity", "wind", "wind_speed", "pressure",
+        "rainfall", "rain", "cloud", "solar", "irradiance", "ghi", "dni", "thermal", "hydro", "nuclear",
+        "coal", "gas", "generation", "price", "cost", "rate", "mrp", "fee", "date", "time", "hour",
+        "minute", "second", "day", "week", "month", "quarter", "year", "season", "season_code",
+        "holiday", "day_before_holiday", "day_after_holiday", "weekday", "weekend", "is_weekend",
+        "day_of_week", "dayofweek", "payday", "payday_week", "promo", "discount",
+        "load_mw", "demand_mw", "sales", "revenue", "qty", "quantity", "units", "target",
+        "demand", "load", "consumption", "usage", "energy", "power", "voltage", "current", "frequency",
+        "pct", "code", "flag",
     }
+    EXACT_UNIT_ONLY_NAMES = {"mw", "mwh", "kw", "kwh", "gw", "gwh"}
+
+    results: dict[str, dict[str, Any]] = {}
+    remaining_cols: list[str] = []
 
     for col in columns:
-        clean = re.sub(r"[^a-zA-Z0-9]+", "_", str(col)).lower().strip("_")
-        if not clean or clean.startswith("unnamed") or clean in ("index", "id", "row_id", "level_0"):
+        clean = _norm_schema_col(col)
+        if not clean or clean.startswith("unnamed") or clean in ("index", "id", "row_id", "level_0") or clean in EXACT_UNIT_ONLY_NAMES:
+            results[col] = {"is_geographic": False, "geographic_level": "none", "confidence": 0.95, "method": "rule_index_exclusion"}
             continue
-
-        # Check total / parent aggregate keywords
-        if clean in TOTAL_KEYWORDS or clean.startswith("total_") or clean.endswith("_total"):
-            results[col] = {
-                "is_geographic": True,
-                "geographic_level": "aggregate_total",
-                "confidence": 0.95,
-                "method": "rule_heuristic",
-            }
+        is_metric = any(
+            clean == k or clean.startswith(f"{k}_") or clean.endswith(f"_{k}")
+            for k in EXCLUDED_METRIC_KEYWORDS
+        )
+        # Preserve "total_generation_mw" as non-geo metric while keeping true parent geo totals (e.g. "Total", "National_Total")
+        is_total_kw = (clean in TOTAL_KEYWORDS or clean.startswith("total_") or clean.endswith("_total")) and not any(
+            m in clean for m in ("generation", "solar", "wind", "hydro", "sales", "revenue", "mw", "kwh", "mwh", "temp")
+        )
+        if is_metric and not is_total_kw:
+            results[col] = {"is_geographic": False, "geographic_level": "none", "confidence": 0.95, "method": "rule_metric_exclusion"}
             continue
-
-        if any(clean == k or clean.startswith(f"{k}_") or clean.endswith(f"_{k}") for k in EXCLUDED_METRIC_KEYWORDS):
+        if is_total_kw:
+            results[col] = {"is_geographic": True, "geographic_level": "aggregate_total", "confidence": 0.95, "method": "rule_heuristic"}
             continue
-
-        # Check level explicit markers
+        # Explicit geographic/site/grid entity markers resolved deterministically (avoids latency & LLM refusal on synthetic regional series)
         if any(marker in clean for marker in ("state", "prov")):
             results[col] = {"is_geographic": True, "geographic_level": "state", "confidence": 0.90, "method": "rule_heuristic"}
-        elif any(marker in clean for marker in ("region", "zone", "territory")):
-            results[col] = {"is_geographic": True, "geographic_level": "region", "confidence": 0.88, "method": "rule_heuristic"}
-        elif any(marker in clean for marker in ("city", "town", "metro", "area")):
+            continue
+        if any(marker in clean for marker in ("region", "zone", "territory", "sector")):
+            results[col] = {"is_geographic": True, "geographic_level": "region", "confidence": 0.90, "method": "rule_heuristic"}
+            continue
+        if any(marker in clean for marker in ("city", "town", "metro", "substation", "station", "site", "facility", "depot", "hub", "terminal")):
             results[col] = {"is_geographic": True, "geographic_level": "city", "confidence": 0.88, "method": "rule_heuristic"}
-        elif any(marker in clean for marker in ("district", "county")):
+            continue
+        if any(marker in clean for marker in ("district", "county", "grid")):
             results[col] = {"is_geographic": True, "geographic_level": "district", "confidence": 0.88, "method": "rule_heuristic"}
-        elif any(marker in clean for marker in ("country", "nation")):
+            continue
+        if any(marker in clean for marker in ("country", "nation")):
             results[col] = {"is_geographic": True, "geographic_level": "country", "confidence": 0.90, "method": "rule_heuristic"}
-        else:
-            # Check geographic suffixes or capitalized proper nouns
-            geo_morphemes = ("land", "stan", "burg", "ville", "shire", "ton", "bad", "pur", "nagar", "garh", "wood", "field", "port", "bay", "ford", "berg")
-            if any(clean.endswith(m) for m in geo_morphemes) or (len(str(col)) >= 2 and str(col)[0].isupper() and not any(char.isdigit() for char in str(col))):
-                results[col] = {
-                    "is_geographic": True,
-                    "geographic_level": "state",  # Default geographic level candidate
-                    "confidence": 0.75,
-                    "method": "linguistic_heuristic",
-                }
+            continue
+        if clean.startswith("series_") or clean.endswith("_series"):
+            results[col] = {"is_geographic": True, "geographic_level": "region", "confidence": 0.85, "method": "rule_heuristic"}
+            continue
+        remaining_cols.append(col)
+
+    if remaining_cols:
+        groq_key = _get_config_var("GROQ_API_KEY")
+        groq_model = _get_config_var("GROQ_MODEL", "openai/gpt-oss-120b")
+        ollama_url = _get_config_var("OLLAMA_BASE_URL", "http://localhost:11434")
+        ollama_model = _get_config_var("OLLAMA_MODEL", "qwen3:8b")
+
+        sys_prompt = (
+            "You are an expert geographical data engineer for time-series forecasting systems. "
+            "Your task is to analyze dataset column names and determine which represent geographic entities "
+            "(such as states, provinces, regions, districts, cities, countries, territories, or parent aggregate totals) "
+            "versus non-geographic parameters (metrics, dates, indices, temperatures, sensor readings, identifiers). "
+            "RULES:\n"
+            "1. You MUST only analyze columns from the provided AVAILABLE COLUMNS list.\n"
+            "2. Do NOT invent or alter column names.\n"
+            "3. Output ONLY a valid JSON object mapping each column to:\n"
+            "   {\"is_geographic\": true|false, \"geographic_level\": \"state\"|\"province\"|\"region\"|\"city\"|\"country\"|\"district\"|\"aggregate_total\"|\"none\", \"confidence\": <float_0_to_1>}.\n"
+            "4. Columns representing a summary or sum total across areas (e.g., Total, All, National, Overall) should have geographic_level=\"aggregate_total\"."
+        )
+
+        user_prompt = f"AVAILABLE COLUMNS IN DATASET:\n{json.dumps(remaining_cols)}\n\n"
+        if sample_data:
+            filtered_samples = {c: sample_data[c] for c in remaining_cols if c in sample_data}
+            if filtered_samples:
+                user_prompt += f"SAMPLE PREVIEW VALUES:\n{json.dumps(filtered_samples)}\n\n"
+        user_prompt += "Return compact single-line JSON mapping of geographic classification:"
+
+        raw_response = None
+        if groq_key and groq_key.strip():
+            raw_response = call_groq_api(
+                groq_key.strip(),
+                groq_model,
+                sys_prompt,
+                user_prompt,
+                timeout=6,
+                max_tokens=1400,
+            )
+
+        if not raw_response and check_ollama_model_available(ollama_url, ollama_model):
+            raw_response = call_ollama_api(ollama_url, ollama_model, sys_prompt, user_prompt)
+
+        llm_parsed_cols: set[str] = set()
+        if raw_response:
+            try:
+                cleaned_raw = re.sub(r"```(?:json)?", "", raw_response, flags=re.IGNORECASE).replace("```", "").strip()
+                json_match = re.search(r"\{[\s\S]*\}", cleaned_raw)
+                if json_match:
+                    candidate_json = re.sub(r",\s*([}\]])", r"\1", json_match.group(0))
+                    parsed = json.loads(candidate_json, strict=False)
+                    if isinstance(parsed, dict):
+                        for col_name, meta in parsed.items():
+                            if col_name in valid_cols_set and isinstance(meta, dict):
+                                is_geo = bool(meta.get("is_geographic", False))
+                                geo_lvl = str(meta.get("geographic_level", "none")).lower()
+                                conf = float(meta.get("confidence", 0.0))
+                                if conf >= 0.5:
+                                    results[col_name] = {
+                                        "is_geographic": is_geo,
+                                        "geographic_level": geo_lvl if is_geo else "none",
+                                        "confidence": min(1.0, conf),
+                                        "method": "llm_semantic",
+                                    }
+                                    llm_parsed_cols.add(col_name)
+            except Exception as err:
+                logger.warning(f"Failed to parse LLM geographic classification response: {err}")
+
+        # Deterministic fallback ONLY for columns still unclassified
+        for col in remaining_cols:
+            if col in llm_parsed_cols:
+                continue
+            clean = _norm_schema_col(col)
+            if any(marker in clean for marker in ("state", "prov")):
+                results[col] = {"is_geographic": True, "geographic_level": "state", "confidence": 0.90, "method": "rule_heuristic"}
+            elif any(marker in clean for marker in ("region", "zone", "territory")):
+                results[col] = {"is_geographic": True, "geographic_level": "region", "confidence": 0.88, "method": "rule_heuristic"}
+            elif any(marker in clean for marker in ("city", "town", "metro", "area")):
+                results[col] = {"is_geographic": True, "geographic_level": "city", "confidence": 0.88, "method": "rule_heuristic"}
+            elif any(marker in clean for marker in ("district", "county")):
+                results[col] = {"is_geographic": True, "geographic_level": "district", "confidence": 0.88, "method": "rule_heuristic"}
+            elif any(marker in clean for marker in ("country", "nation")):
+                results[col] = {"is_geographic": True, "geographic_level": "country", "confidence": 0.90, "method": "rule_heuristic"}
+            else:
+                geo_morphemes = ("land", "stan", "burg", "ville", "shire", "ton", "bad", "pur", "nagar", "garh", "wood", "field", "port", "bay", "ford", "berg")
+                if any(clean.endswith(m) for m in geo_morphemes) or (len(str(col).strip()) >= 2 and str(col).strip()[0].isupper() and not any(char.isdigit() for char in str(col))):
+                    results[col] = {
+                        "is_geographic": True,
+                        "geographic_level": "state",
+                        "confidence": 0.75,
+                        "method": "linguistic_heuristic",
+                    }
+                else:
+                    results[col] = {
+                        "is_geographic": False,
+                        "geographic_level": "none",
+                        "confidence": 0.70,
+                        "method": "rule_fallback",
+                    }
+
+    with _cache_lock():
+        if len(_LLM_SCHEMA_CACHE) >= _MAX_LLM_SCHEMA_CACHE:
+            _LLM_SCHEMA_CACHE.pop(next(iter(_LLM_SCHEMA_CACHE)))
+        _LLM_SCHEMA_CACHE[cache_key] = {k: dict(v) for k, v in results.items()}
 
     return results
 

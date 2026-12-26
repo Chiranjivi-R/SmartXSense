@@ -1,13 +1,10 @@
-import React, { useEffect, useState } from 'react';
-import { fetchSystemSettings } from '../../services/mlApi';
+// SmartXSense: System Settings Page
+// Refactored with minimalist SaaS styling, Lucide icons, and unified design tokens.
 
-const COLORS = {
-  primary: '#00D4FF',
-  accent: '#FF6B6B',
-  success: '#00E5A0',
-  bg: { dark: '#060B1A', card: '#0D1530', border: '#1E2D5A' },
-  text: { primary: '#E8F0FF', secondary: '#8899CC', muted: '#4A5B8A' },
-};
+import React, { useEffect, useState } from 'react';
+import { Settings, RefreshCw, CheckCircle2, XCircle, AlertCircle, Server } from 'lucide-react';
+import { fetchSystemSettings } from '../../services/mlApi';
+import { THEME, STYLES } from '../../styles/theme';
 
 export default function SystemSettingsPage() {
   const [loading, setLoading] = useState(true);
@@ -32,64 +29,81 @@ export default function SystemSettingsPage() {
   }, []);
 
   return (
-    <div style={{ maxWidth: 760 }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, marginBottom: 20, flexWrap: 'wrap' }}>
+    <div style={{ maxWidth: 760, fontFamily: THEME.font.sans }}>
+      {/* Page Header */}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, marginBottom: 24, flexWrap: 'wrap' }}>
         <div>
-          <h2 style={{ margin: 0, fontSize: 24, fontWeight: 900, color: COLORS.text.primary }}>Settings</h2>
-          <p style={{ margin: '6px 0 0', fontSize: 13, color: COLORS.text.secondary }}>
-            Read-only system information from the live application.
+          <h1 style={{ margin: 0, fontSize: 22, fontWeight: 700, color: THEME.text.primary, letterSpacing: '-0.02em' }}>
+            System Settings &amp; Telemetry
+          </h1>
+          <p style={{ margin: '4px 0 0', fontSize: 13, color: THEME.text.secondary }}>
+            Read-only platform specifications, active API interfaces, and deployment flags.
           </p>
         </div>
-        <button type="button" onClick={load} disabled={loading} style={refreshStyle(loading)}>
-          {loading ? 'Refreshing…' : 'Refresh'}
+        <button type="button" onClick={load} disabled={loading} style={STYLES.btnSecondary}>
+          <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
+          <span>{loading ? 'Refreshing...' : 'Refresh'}</span>
         </button>
       </div>
 
       {error && (
-        <div style={{ background: `${COLORS.accent}18`, border: `1px solid ${COLORS.accent}44`, borderRadius: 12, padding: 14, color: COLORS.accent, marginBottom: 16 }}>
-          {error}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, background: THEME.semantic.dangerBg, border: `1px solid ${THEME.semantic.dangerBorder}`, borderRadius: THEME.radius.md, padding: 14, color: THEME.semantic.danger, marginBottom: 20 }}>
+          <AlertCircle size={18} style={{ flexShrink: 0 }} />
+          <span style={{ fontSize: 13 }}>{error}</span>
         </div>
       )}
 
-      {loading && !data && <div style={{ color: COLORS.text.secondary }}>Loading system information…</div>}
+      {loading && !data && (
+        <div style={{ color: THEME.text.secondary, padding: '32px 0', fontSize: 13 }}>Loading system parameters...</div>
+      )}
 
       {data && (
-        <>
-          <div style={{ background: COLORS.bg.card, border: `1px solid ${COLORS.bg.border}`, borderRadius: 14, padding: 18, marginBottom: 16 }}>
-            <div style={{ fontWeight: 700, marginBottom: 12 }}>System Information</div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+          <div style={STYLES.card}>
+            <div style={{ fontWeight: 600, fontSize: 14, color: THEME.text.primary, marginBottom: 12 }}>
+              Runtime Specifications
+            </div>
             {[
-              ['Name', data.application],
+              ['Application', data.application],
               ['Frontend Version', data.frontend_version],
               ['API Version', data.api_version],
-              ['Backend Status', data.backend_status],
+              ['Backend Service', data.backend_status],
             ].map(([label, value]) => (
               <Row key={label} label={label} value={value} />
             ))}
           </div>
 
-          <div style={{ background: COLORS.bg.card, border: `1px solid ${COLORS.bg.border}`, borderRadius: 14, padding: 18, marginBottom: 16 }}>
-            <div style={{ fontWeight: 700, marginBottom: 12 }}>Application Capabilities</div>
+          <div style={STYLES.card}>
+            <div style={{ fontWeight: 600, fontSize: 14, color: THEME.text.primary, marginBottom: 12 }}>
+              Supported Domains &amp; Algorithms
+            </div>
             <Row label="Domains" value={(data.supported_domains || []).join(', ')} />
-            <Row label="Models" value={(data.supported_models || []).join(', ')} />
+            <Row label="Model Families" value={(data.supported_models || []).join(', ')} />
           </div>
 
-          <div style={{ background: COLORS.bg.card, border: `1px solid ${COLORS.bg.border}`, borderRadius: 14, padding: 18, marginBottom: 16 }}>
-            <div style={{ fontWeight: 700, marginBottom: 12 }}>API Availability</div>
+          <div style={STYLES.card}>
+            <div style={{ fontWeight: 600, fontSize: 14, color: THEME.text.primary, marginBottom: 12 }}>
+              API Endpoints Status
+            </div>
             {Object.entries(data.apis || {}).map(([key, value]) => (
-              <Row key={key} label={key.replace(/_/g, ' ')} value={value ? 'Available' : 'Unavailable'} ok={Boolean(value)} />
+              <Row key={key} label={key.replace(/_/g, ' ')} value={value ? 'Operational' : 'Offline'} ok={Boolean(value)} />
             ))}
           </div>
 
-          <div style={{ background: COLORS.bg.card, border: `1px solid ${COLORS.bg.border}`, borderRadius: 14, padding: 18 }}>
-            <div style={{ fontWeight: 700, marginBottom: 12 }}>Capability Flags</div>
+          <div style={STYLES.card}>
+            <div style={{ fontWeight: 600, fontSize: 14, color: THEME.text.primary, marginBottom: 12 }}>
+              Engine Feature Flags
+            </div>
             {Object.entries(data.capabilities || {}).map(([key, value]) => (
-              <Row key={key} label={key.replace(/_/g, ' ')} value={value ? 'Enabled' : 'Disabled'} ok={Boolean(value)} />
+              <Row key={key} label={key.replace(/_/g, ' ')} value={value ? 'Active' : 'Disabled'} ok={Boolean(value)} />
             ))}
             {(data.notes || []).map((note) => (
-              <div key={note} style={{ marginTop: 10, fontSize: 12, color: COLORS.text.muted }}>{note}</div>
+              <div key={note} style={{ marginTop: 12, fontSize: 12, color: THEME.text.muted, lineHeight: 1.5 }}>
+                • {note}
+              </div>
             ))}
           </div>
-        </>
+        </div>
       )}
     </div>
   );
@@ -97,19 +111,16 @@ export default function SystemSettingsPage() {
 
 function Row({ label, value, ok }) {
   return (
-    <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, padding: '8px 0', borderBottom: '1px solid #1E2D5A', fontSize: 13 }}>
-      <span style={{ color: '#4A5B8A', textTransform: 'capitalize' }}>{label}</span>
-      <span style={{ color: ok === false ? '#FF6B6B' : ok ? '#00E5A0' : '#E8F0FF', textAlign: 'right' }}>{String(value)}</span>
+    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, padding: '10px 0', borderBottom: `1px solid ${THEME.bg.borderSubtle}`, fontSize: 13 }}>
+      <span style={{ color: THEME.text.secondary }}>{label}</span>
+      <span style={{
+        color: ok === false ? THEME.semantic.danger : ok ? THEME.semantic.success : THEME.text.primary,
+        fontWeight: ok !== undefined ? 600 : 500,
+        textAlign: 'right',
+        fontFamily: typeof value === 'number' ? THEME.font.mono : 'inherit',
+      }}>
+        {String(value)}
+      </span>
     </div>
   );
 }
-
-const refreshStyle = (disabled) => ({
-  background: '#060B1A',
-  border: '1px solid #1E2D5A',
-  color: '#00D4FF',
-  borderRadius: 10,
-  padding: '8px 14px',
-  fontWeight: 700,
-  cursor: disabled ? 'not-allowed' : 'pointer',
-});

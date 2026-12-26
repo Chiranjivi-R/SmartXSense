@@ -847,3 +847,18 @@ def save_benchmark_cache(
         tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         os.replace(tmp_path, path)
         return payload
+
+
+# ── Re-export forecast response cache utilities ───────────────────────────────
+from .forecast_cache import (
+    FORECAST_CACHE_VERSION,
+    SUPPORTED_DEMO_DATASETS,
+    compute_forecast_cache_key,
+    forecast_cache_path,
+    forecast_pointer_path,
+    get_latest_forecast_for_dataset,
+    is_demo_dataset,
+    save_forecast_cache,
+    try_load_forecast_cache,
+    update_forecast_cache_explanation,
+)

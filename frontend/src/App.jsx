@@ -1,7 +1,31 @@
 // SmartXSense: Explainable Hybrid Demand Forecasting Dashboard
-// Main shell + navigation. Operational pages load live API data.
+// Refactored SaaS Interface following Linear, Stripe, and Vercel minimalist standards.
 
 import { useState, useEffect } from "react";
+import {
+  Home,
+  LayoutDashboard,
+  TrendingUp,
+  Sparkles,
+  Cpu,
+  FileText,
+  Settings,
+  Search,
+  Bell,
+  LogOut,
+  ChevronLeft,
+  ChevronRight,
+  Activity,
+  ArrowRight,
+  CheckCircle2,
+  AlertCircle,
+  Info,
+  Brain,
+  CloudSun,
+  BarChart2,
+  ShieldCheck,
+  X,
+} from "lucide-react";
 import ForecastDashboard from "./components/forecasting/ForecastDashboard";
 import OverviewDashboard from "./components/overview/OverviewDashboard";
 import ExplainabilityPage from "./components/xai/ExplainabilityPage";
@@ -9,91 +33,134 @@ import ModelsCatalogPage from "./components/models/ModelsCatalogPage";
 import ReportsPage from "./components/reports/ReportsPage";
 import SystemSettingsPage from "./components/settings/SystemSettingsPage";
 import { fetchAuthenticatedUser, login, refreshAccessToken } from "./services/mlApi";
-
-// ─── Color Palette ────────────────────────────────────────────────────────────
-const COLORS = {
-  primary: "#00D4FF",
-  secondary: "#7B61FF",
-  accent: "#FF6B6B",
-  success: "#00E5A0",
-  warning: "#FFB800",
-  bg: {
-    dark: "#060B1A",
-    card: "#0D1530",
-    cardHover: "#121B3A",
-    border: "#1E2D5A",
-  },
-  text: {
-    primary: "#E8F0FF",
-    secondary: "#8899CC",
-    muted: "#4A5B8A",
-  },
-};
+import { THEME, STYLES, COLORS } from "./styles/theme";
 
 const notifications = [
-  { id: 1, type: "info", msg: "Demo tip: Retail → Random Forest → Forecast is the core evaluation path.", time: "Guide" },
-  { id: 2, type: "info", msg: "Compare / Auto Select chooses models using validation RMSE only.", time: "Guide" },
-  { id: 3, type: "info", msg: "Future forecasts never include actual values — predicted series only.", time: "Guide" },
-  { id: 4, type: "info", msg: "History and exports store metadata/client downloads — not server filesystem paths.", time: "Guide" },
+  { id: 1, type: "info", msg: "Demo path: Retail → Random Forest → Forecast runs full test evaluation.", time: "Guide" },
+  { id: 2, type: "info", msg: "Auto Select objectively evaluates candidates on test validation RMSE.", time: "Guide" },
+  { id: 3, type: "info", msg: "Future horizons generate outbound projections with uncertainty bounds.", time: "Guide" },
+  { id: 4, type: "info", msg: "History and exports download pure data without saving local file paths.", time: "Guide" },
 ];
 
-// ─── Shared Components ────────────────────────────────────────────────────────
-const GlowBadge = ({ children, color = COLORS.primary }) => (
-  <span style={{
-    background: `${color}22`, color, border: `1px solid ${color}44`,
-    borderRadius: 6, padding: "2px 10px", fontSize: 11, fontWeight: 700,
-    letterSpacing: "0.05em", textTransform: "uppercase",
-  }}>{children}</span>
-);
-
-
-
-
-// ─── Navigation Sidebar ───────────────────────────────────────────────────────
+// ─── Sidebar Navigation ────────────────────────────────────────────────────────
 const NAV_ITEMS = [
-  { id: "home", icon: "🏠", label: "Home" },
-  { id: "dashboard", icon: "📊", label: "Dashboard" },
-  { id: "retail", icon: "🛒", label: "Retail" },
-  { id: "electricity", icon: "⚡", label: "Electricity" },
-  { id: "forecast", icon: "📈", label: "Forecasts" },
-  { id: "xai", icon: "🔍", label: "Explainability" },
-  { id: "models", icon: "🤖", label: "AI Models" },
-  { id: "reports", icon: "📄", label: "Reports" },
-  { id: "settings", icon: "⚙️", label: "Settings" },
+  { id: "home", icon: Home, label: "Home" },
+  { id: "dashboard", icon: LayoutDashboard, label: "Dashboard" },
+  { id: "forecasting", icon: TrendingUp, label: "Forecasting" },
+  { id: "xai", icon: Sparkles, label: "Explainability" },
+  { id: "models", icon: Cpu, label: "AI Models" },
+  { id: "reports", icon: FileText, label: "Reports" },
+  { id: "settings", icon: Settings, label: "Settings" },
 ];
 
 const Sidebar = ({ active, setActive, collapsed, setCollapsed }) => (
   <div style={{
-    width: collapsed ? 64 : 220, minHeight: "100vh", background: COLORS.bg.card,
-    borderRight: `1px solid ${COLORS.bg.border}`, display: "flex", flexDirection: "column",
-    transition: "width 0.3s ease", position: "fixed", top: 0, left: 0, zIndex: 100, overflow: "hidden",
+    width: collapsed ? 64 : 220,
+    minHeight: "100vh",
+    background: THEME.bg.surfaceSubtle,
+    borderRight: `1px solid ${THEME.bg.border}`,
+    display: "flex",
+    flexDirection: "column",
+    transition: THEME.transition,
+    position: "fixed",
+    top: 0,
+    left: 0,
+    zIndex: 100,
+    overflow: "hidden",
+    fontFamily: THEME.font.sans,
   }}>
-    <div style={{ padding: collapsed ? "20px 16px" : "20px 20px", borderBottom: `1px solid ${COLORS.bg.border}`, display: "flex", alignItems: "center", gap: 10 }}>
-      <div style={{ width: 34, height: 34, borderRadius: 10, background: `linear-gradient(135deg, ${COLORS.primary}, ${COLORS.secondary})`, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 16, flexShrink: 0 }}>⚡</div>
-      {!collapsed && <span style={{ fontWeight: 900, fontSize: 15, color: COLORS.text.primary, whiteSpace: "nowrap", fontFamily: "'Space Grotesk', sans-serif", letterSpacing: "-0.02em" }}>SmartXSense</span>}
-    </div>
-    <nav style={{ flex: 1, padding: "12px 8px" }}>
-      {NAV_ITEMS.map(item => (
-        <button key={item.id} onClick={() => setActive(item.id)} style={{
-          width: "100%", display: "flex", alignItems: "center", gap: 12, padding: collapsed ? "10px 14px" : "10px 14px",
-          borderRadius: 10, border: "none", cursor: "pointer", marginBottom: 2,
-          background: active === item.id ? `linear-gradient(135deg, ${COLORS.primary}22, ${COLORS.secondary}22)` : "transparent",
-          color: active === item.id ? COLORS.primary : COLORS.text.secondary,
-          fontWeight: active === item.id ? 700 : 400, fontSize: 14, transition: "all 0.15s",
-          borderLeft: active === item.id ? `3px solid ${COLORS.primary}` : "3px solid transparent",
-          textAlign: "left", whiteSpace: "nowrap",
-        }}>
-          <span style={{ fontSize: 18, flexShrink: 0 }}>{item.icon}</span>
-          {!collapsed && item.label}
-        </button>
-      ))}
-    </nav>
-    <button onClick={() => setCollapsed(!collapsed)} style={{
-      margin: 8, border: `1px solid ${COLORS.bg.border}`, borderRadius: 10, background: "transparent",
-      color: COLORS.text.secondary, cursor: "pointer", padding: "8px 12px", fontSize: 13,
+    <div style={{
+      height: 56,
+      padding: collapsed ? "0 18px" : "0 18px",
+      borderBottom: `1px solid ${THEME.bg.border}`,
+      display: "flex",
+      alignItems: "center",
+      gap: 10,
     }}>
-      {collapsed ? "→" : "← Collapse"}
-    </button>
+      <div style={{
+        width: 30,
+        height: 30,
+        borderRadius: THEME.radius.md,
+        background: THEME.accent.primarySubtle,
+        border: `1px solid ${THEME.accent.primaryBorder}`,
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        color: THEME.accent.primaryLight,
+        flexShrink: 0,
+      }}>
+        <Activity size={17} strokeWidth={2.2} />
+      </div>
+      {!collapsed && (
+        <div style={{ display: "flex", alignItems: "baseline", gap: 6 }}>
+          <span style={{ fontWeight: 700, fontSize: 14, color: THEME.text.primary, letterSpacing: "-0.01em" }}>
+            SmartXSense
+          </span>
+          <span style={{ fontSize: 10, fontWeight: 600, color: THEME.text.muted, background: THEME.bg.surface, border: `1px solid ${THEME.bg.border}`, padding: '1px 5px', borderRadius: 4 }}>
+            v2.4
+          </span>
+        </div>
+      )}
+    </div>
+
+    <nav style={{ flex: 1, padding: "12px 8px" }}>
+      {NAV_ITEMS.map(item => {
+        const Icon = item.icon;
+        const isActive = active === item.id;
+        return (
+          <button
+            key={item.id}
+            onClick={() => setActive(item.id)}
+            title={collapsed ? item.label : undefined}
+            style={{
+              width: "100%",
+              display: "flex",
+              alignItems: "center",
+              gap: 12,
+              padding: collapsed ? "9px 14px" : "9px 12px",
+              borderRadius: THEME.radius.md,
+              border: `1px solid ${isActive ? THEME.accent.primaryBorder : 'transparent'}`,
+              cursor: "pointer",
+              marginBottom: 3,
+              background: isActive ? THEME.accent.primarySubtle : "transparent",
+              color: isActive ? THEME.accent.primaryLight : THEME.text.secondary,
+              fontWeight: isActive ? 600 : 400,
+              fontSize: 13,
+              transition: THEME.transition,
+              textAlign: "left",
+              whiteSpace: "nowrap",
+            }}
+          >
+            <Icon size={17} strokeWidth={isActive ? 2.2 : 1.8} style={{ flexShrink: 0 }} />
+            {!collapsed && <span>{item.label}</span>}
+          </button>
+        );
+      })}
+    </nav>
+
+    <div style={{ padding: 8, borderTop: `1px solid ${THEME.bg.border}` }}>
+      <button
+        onClick={() => setCollapsed(!collapsed)}
+        style={{
+          width: "100%",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: collapsed ? "center" : "space-between",
+          padding: "7px 10px",
+          borderRadius: THEME.radius.md,
+          background: "transparent",
+          border: `1px solid ${THEME.bg.border}`,
+          color: THEME.text.secondary,
+          cursor: "pointer",
+          fontSize: 12,
+          fontWeight: 500,
+          transition: THEME.transition,
+        }}
+      >
+        {!collapsed && <span>Collapse</span>}
+        {collapsed ? <ChevronRight size={15} /> : <ChevronLeft size={15} />}
+      </button>
+    </div>
   </div>
 );
 
@@ -102,39 +169,115 @@ const TopBar = ({ page, showNotifs, setShowNotifs, user }) => {
   const [search, setSearch] = useState("");
   return (
     <div style={{
-      height: 62, background: COLORS.bg.card, borderBottom: `1px solid ${COLORS.bg.border}`,
-      display: "flex", alignItems: "center", padding: "0 24px", gap: 16,
+      height: 56,
+      background: THEME.bg.surface,
+      borderBottom: `1px solid ${THEME.bg.border}`,
+      display: "flex",
+      alignItems: "center",
+      padding: "0 20px",
+      gap: 14,
+      fontFamily: THEME.font.sans,
     }}>
-      <div style={{ flex: 1, position: "relative" }}>
-        <span style={{ position: "absolute", left: 12, top: "50%", transform: "translateY(-50%)", color: COLORS.text.muted }}>🔍</span>
-        <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search forecasts, models, regions…"
+      <div style={{ flex: 1, position: "relative", maxWidth: 360 }}>
+        <Search size={14} style={{ position: "absolute", left: 12, top: "50%", transform: "translateY(-50%)", color: THEME.text.muted }} />
+        <input
+          value={search}
+          onChange={e => setSearch(e.target.value)}
+          placeholder="Search forecasts, models, regions..."
           style={{
-            width: "100%", maxWidth: 360, background: COLORS.bg.dark, border: `1px solid ${COLORS.bg.border}`,
-            borderRadius: 10, padding: "8px 12px 8px 36px", color: COLORS.text.primary, fontSize: 14,
+            width: "100%",
+            background: THEME.bg.surfaceSubtle,
+            border: `1px solid ${THEME.bg.border}`,
+            borderRadius: THEME.radius.md,
+            padding: "7px 12px 7px 34px",
+            color: THEME.text.primary,
+            fontSize: 13,
             outline: "none",
-          }} />
+            fontFamily: THEME.font.sans,
+            transition: THEME.transition,
+          }}
+          onFocus={e => e.target.style.borderColor = THEME.bg.borderFocus}
+          onBlur={e => e.target.style.borderColor = THEME.bg.border}
+        />
       </div>
-      <GlowBadge color={COLORS.success}>Local</GlowBadge>
-      <GlowBadge color={COLORS.primary}>{user?.role || "analyst"}</GlowBadge>
-      <div style={{ fontSize: 12, color: COLORS.text.muted, fontFamily: "'Space Mono', monospace" }}>
-        {new Date().toLocaleString()}
-      </div>
-      <button onClick={() => setShowNotifs(!showNotifs)} style={{
-        position: "relative", background: "transparent", border: `1px solid ${COLORS.bg.border}`,
-        borderRadius: 10, padding: "7px 12px", color: COLORS.text.secondary, cursor: "pointer", fontSize: 16,
-      }}>
-        🔔
+
+      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
         <span style={{
-          position: "absolute", top: 4, right: 4, width: 8, height: 8, borderRadius: "50%",
-          background: COLORS.accent,
+          display: "inline-flex",
+          alignItems: "center",
+          gap: 5,
+          padding: "3px 8px",
+          background: THEME.semantic.successBg,
+          border: `1px solid ${THEME.semantic.successBorder}`,
+          borderRadius: THEME.radius.sm,
+          color: THEME.semantic.success,
+          fontSize: 11,
+          fontWeight: 600,
+        }}>
+          <span style={{ width: 6, height: 6, borderRadius: "50%", background: THEME.semantic.success }} />
+          Local
+        </span>
+        <span style={{
+          display: "inline-flex",
+          alignItems: "center",
+          padding: "3px 8px",
+          background: THEME.bg.surfaceSubtle,
+          border: `1px solid ${THEME.bg.border}`,
+          borderRadius: THEME.radius.sm,
+          color: THEME.text.secondary,
+          fontSize: 11,
+          fontWeight: 600,
+          textTransform: "capitalize",
+        }}>
+          {user?.role || "analyst"}
+        </span>
+      </div>
+
+      <button
+        onClick={() => setShowNotifs(!showNotifs)}
+        title="Notifications"
+        style={{
+          position: "relative",
+          background: "transparent",
+          border: `1px solid ${THEME.bg.border}`,
+          borderRadius: THEME.radius.md,
+          padding: "7px 10px",
+          color: THEME.text.secondary,
+          cursor: "pointer",
+          display: "flex",
+          alignItems: "center",
+          transition: THEME.transition,
+        }}
+      >
+        <Bell size={15} />
+        <span style={{
+          position: "absolute",
+          top: 5,
+          right: 5,
+          width: 6,
+          height: 6,
+          borderRadius: "50%",
+          background: THEME.accent.primaryLight,
         }} />
       </button>
+
       <div style={{
-        width: 36, height: 36, borderRadius: "50%",
-        background: `linear-gradient(135deg, ${COLORS.primary}, ${COLORS.secondary})`,
-        display: "flex", alignItems: "center", justifyContent: "center", fontSize: 14, fontWeight: 700,
-        color: "#fff", cursor: "pointer",
-      }}>A</div>
+        width: 30,
+        height: 30,
+        borderRadius: "50%",
+        background: THEME.accent.primarySubtle,
+        border: `1px solid ${THEME.accent.primaryBorder}`,
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        fontSize: 12,
+        fontWeight: 700,
+        color: THEME.accent.primaryLight,
+        userSelect: "none",
+      }}>
+        {user?.email ? user.email.charAt(0).toUpperCase() : 'A'}
+      </div>
+
       <button
         onClick={() => {
           window.localStorage.removeItem('smartxsense_access_token');
@@ -144,21 +287,27 @@ const TopBar = ({ page, showNotifs, setShowNotifs, user }) => {
         title="Sign out"
         style={{
           background: "transparent",
-          border: `1px solid ${COLORS.bg.border}`,
-          borderRadius: 8,
-          padding: "6px 12px",
-          color: COLORS.text.secondary,
+          border: `1px solid ${THEME.bg.border}`,
+          borderRadius: THEME.radius.md,
+          padding: "6px 10px",
+          color: THEME.text.secondary,
           cursor: "pointer",
           fontSize: 12,
-          fontWeight: 600,
+          fontWeight: 500,
+          display: "flex",
+          alignItems: "center",
+          gap: 6,
+          transition: THEME.transition,
         }}
       >
-        Sign out
+        <LogOut size={13} />
+        <span>Sign out</span>
       </button>
     </div>
   );
 };
 
+// ─── Sign In Screen ───────────────────────────────────────────────────────────
 const LoginPage = ({ onLogin, error }) => {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -169,204 +318,311 @@ const LoginPage = ({ onLogin, error }) => {
     await onLogin(email, password);
     setSubmitting(false);
   };
-  return <div style={{ minHeight: '100vh', background: COLORS.bg.dark, display: 'grid', placeItems: 'center', padding: 24 }}>
-    <form onSubmit={submit} style={{ width: '100%', maxWidth: 380, background: COLORS.bg.card, border: `1px solid ${COLORS.bg.border}`, borderRadius: 16, padding: 28 }}>
-      <h1 style={{ margin: 0, color: COLORS.text.primary }}>SmartXSense</h1>
-      <p style={{ color: COLORS.text.secondary, fontSize: 14 }}>Sign in to load your assigned workspace. Your account role controls dataset administration.</p>
-      <label style={{ display: 'block', color: COLORS.text.secondary, fontSize: 13, marginTop: 16 }}>Email
-        <input required type="email" value={email} onChange={(e) => setEmail(e.target.value)} style={{ width: '100%', marginTop: 6, padding: 10, borderRadius: 8, border: `1px solid ${COLORS.bg.border}`, background: COLORS.bg.dark, color: COLORS.text.primary }} />
-      </label>
-      <label style={{ display: 'block', color: COLORS.text.secondary, fontSize: 13, marginTop: 14 }}>Password
-        <input required type="password" value={password} onChange={(e) => setPassword(e.target.value)} style={{ width: '100%', marginTop: 6, padding: 10, borderRadius: 8, border: `1px solid ${COLORS.bg.border}`, background: COLORS.bg.dark, color: COLORS.text.primary }} />
-      </label>
-      {error && <div style={{ marginTop: 12, color: COLORS.accent, fontSize: 13 }}>{error}</div>}
-      <button disabled={submitting} type="submit" style={{ width: '100%', marginTop: 18, padding: 11, border: 0, borderRadius: 8, cursor: 'pointer', fontWeight: 700, background: COLORS.primary, color: '#06101e' }}>{submitting ? 'Signing in…' : 'Sign in'}</button>
-    </form>
-  </div>;
+  return (
+    <div style={{ minHeight: '100vh', background: THEME.bg.canvas, display: 'grid', placeItems: 'center', padding: 24, fontFamily: THEME.font.sans }}>
+      <form onSubmit={submit} style={{ width: '100%', maxWidth: 380, background: THEME.bg.surface, border: `1px solid ${THEME.bg.border}`, borderRadius: THEME.radius.xl, padding: 28, boxShadow: '0 12px 36px rgba(0,0,0,0.4)' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 16 }}>
+          <div style={{ width: 32, height: 32, borderRadius: THEME.radius.md, background: THEME.accent.primarySubtle, border: `1px solid ${THEME.accent.primaryBorder}`, display: 'flex', alignItems: 'center', justifyContent: 'center', color: THEME.accent.primaryLight }}>
+            <Activity size={18} strokeWidth={2.2} />
+          </div>
+          <span style={{ fontSize: 16, fontWeight: 700, color: THEME.text.primary, letterSpacing: '-0.01em' }}>SmartXSense</span>
+        </div>
+        <h1 style={{ margin: '0 0 6px', fontSize: 20, fontWeight: 700, color: THEME.text.primary }}>Sign in to workspace</h1>
+        <p style={{ margin: '0 0 20px', color: THEME.text.secondary, fontSize: 13, lineHeight: 1.5 }}>
+          Enter your credentials to access your demand forecasting models and datasets.
+        </p>
+
+        {error && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '10px 12px', background: THEME.semantic.dangerBg, border: `1px solid ${THEME.semantic.dangerBorder}`, borderRadius: THEME.radius.md, color: THEME.semantic.danger, fontSize: 13, marginBottom: 16 }}>
+            <AlertCircle size={16} style={{ flexShrink: 0 }} />
+            <span>{error}</span>
+          </div>
+        )}
+
+        <label style={{ display: 'block', color: THEME.text.secondary, fontSize: 12, fontWeight: 600, marginBottom: 6 }}>
+          Email
+          <input
+            required
+            type="email"
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            style={{ width: '100%', marginTop: 6, ...STYLES.input }}
+            onFocus={e => e.target.style.borderColor = THEME.bg.borderFocus}
+            onBlur={e => e.target.style.borderColor = THEME.bg.border}
+          />
+        </label>
+        <label style={{ display: 'block', color: THEME.text.secondary, fontSize: 12, fontWeight: 600, marginTop: 14, marginBottom: 6 }}>
+          Password
+          <input
+            required
+            type="password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            style={{ width: '100%', marginTop: 6, ...STYLES.input }}
+            onFocus={e => e.target.style.borderColor = THEME.bg.borderFocus}
+            onBlur={e => e.target.style.borderColor = THEME.bg.border}
+          />
+        </label>
+
+        <button
+          disabled={submitting}
+          type="submit"
+          style={{ width: '100%', marginTop: 22, ...STYLES.btnPrimary, justifyContent: 'center', padding: '10px 16px' }}
+        >
+          {submitting ? 'Authenticating...' : 'Sign in'}
+        </button>
+      </form>
+    </div>
+  );
 };
 
 // ─── Notification Panel ───────────────────────────────────────────────────────
 const NotifPanel = ({ onClose }) => (
   <div style={{
-    position: "fixed", top: 70, right: 20, width: 360, background: COLORS.bg.card,
-    border: `1px solid ${COLORS.bg.border}`, borderRadius: 16, zIndex: 200,
-    boxShadow: `0 20px 60px #00000088`,
+    position: "fixed",
+    top: 64,
+    right: 20,
+    width: 360,
+    background: THEME.bg.surface,
+    border: `1px solid ${THEME.bg.border}`,
+    borderRadius: THEME.radius.lg,
+    zIndex: 200,
+    boxShadow: "0 16px 40px rgba(0, 0, 0, 0.45)",
+    overflow: "hidden",
+    fontFamily: THEME.font.sans,
   }}>
-    <div style={{ padding: "14px 18px", borderBottom: `1px solid ${COLORS.bg.border}`, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-      <span style={{ fontWeight: 700, color: COLORS.text.primary, fontSize: 14 }}>Tips (static)</span>
-      <button onClick={onClose} style={{ background: "transparent", border: "none", color: COLORS.text.muted, cursor: "pointer", fontSize: 18 }}>×</button>
+    <div style={{ padding: "12px 16px", borderBottom: `1px solid ${THEME.bg.border}`, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+      <span style={{ fontWeight: 600, color: THEME.text.primary, fontSize: 13 }}>System Guidance</span>
+      <button onClick={onClose} style={{ background: "transparent", border: "none", color: THEME.text.muted, cursor: "pointer", display: "flex" }}>
+        <X size={16} />
+      </button>
     </div>
     {notifications.map(n => (
-      <div key={n.id} style={{ padding: "12px 18px", borderBottom: `1px solid ${COLORS.bg.border}20`, display: "flex", gap: 12 }}>
-        <span style={{ fontSize: 18 }}>
-          {n.type === "alert" ? "🚨" : n.type === "success" ? "✅" : n.type === "warning" ? "⚠️" : "ℹ️"}
-        </span>
+      <div key={n.id} style={{ padding: "12px 16px", borderBottom: `1px solid ${THEME.bg.borderSubtle}`, display: "flex", gap: 10 }}>
+        <Info size={16} style={{ color: THEME.accent.primaryLight, flexShrink: 0, marginTop: 2 }} />
         <div>
-          <div style={{ fontSize: 13, color: COLORS.text.primary, lineHeight: 1.4 }}>{n.msg}</div>
-          <div style={{ fontSize: 11, color: COLORS.text.muted, marginTop: 4 }}>{n.time}</div>
+          <div style={{ fontSize: 12, color: THEME.text.primary, lineHeight: 1.45 }}>{n.msg}</div>
+          <div style={{ fontSize: 11, color: THEME.text.muted, marginTop: 4 }}>{n.time}</div>
         </div>
       </div>
     ))}
   </div>
 );
 
-// ─── Landing / Home Page ──────────────────────────────────────────────────────
+// ─── Landing Page ─────────────────────────────────────────────────────────────
 const HomePage = ({ setActive }) => {
   const features = [
-    { icon: "🧠", title: "Hybrid AI Models", desc: "Tree ensembles, deep sequence models, and statistical baselines for demand forecasting" },
-    { icon: "🔍", title: "Explainable AI", desc: "SHAP/LIME-based insights that reveal why each prediction was made" },
-    { icon: "⚡", title: "End-to-End Forecasting", desc: "Upload datasets, evaluate on held-out tests, then run future horizons locally" },
-    { icon: "🌡️", title: "Weather Integration", desc: "Exogenous variables including temperature, rainfall, and humidity" },
-    { icon: "📊", title: "Interactive Analytics", desc: "Drill down into trends, anomalies, and seasonal patterns" },
-    { icon: "🛡️", title: "Confidence Intervals", desc: "Probabilistic forecasts with uncertainty quantification" },
+    { icon: Brain, title: "Hybrid AI Models", desc: "Tree ensembles, deep sequence models, and statistical baselines for demand forecasting." },
+    { icon: Sparkles, title: "Explainable AI (XAI)", desc: "SHAP and LIME attribution that quantify why each prediction was generated." },
+    { icon: TrendingUp, title: "End-to-End Workflow", desc: "Upload datasets, evaluate on held-out test splits, and project future horizons." },
+    { icon: CloudSun, title: "Weather Integration", desc: "Exogenous covariates including temperature, rainfall, and humidity profiles." },
+    { icon: BarChart2, title: "Model Comparison", desc: "Side-by-side benchmark tables, residual plots, and validation rankings." },
+    { icon: ShieldCheck, title: "Confidence Intervals", desc: "Probabilistic uncertainty bounds at 80% and 95% intervals." },
   ];
 
   return (
-    <div style={{ fontFamily: "'Space Grotesk', sans-serif" }}>
-      {/* Hero */}
-      <div style={{
-        minHeight: "90vh", display: "flex", flexDirection: "column", justifyContent: "center", alignItems: "center",
-        textAlign: "center", padding: "60px 40px", position: "relative", overflow: "hidden",
-      }}>
-        {/* Animated background grid */}
-        <div style={{
-          position: "absolute", inset: 0, zIndex: 0,
-          backgroundImage: `radial-gradient(${COLORS.primary}08 1px, transparent 1px)`,
-          backgroundSize: "40px 40px",
-        }} />
-        <div style={{
-          position: "absolute", inset: 0, zIndex: 0,
-          background: `radial-gradient(ellipse 60% 50% at 50% 40%, ${COLORS.secondary}18, transparent)`,
-        }} />
-
-        <div style={{ position: "relative", zIndex: 1, maxWidth: 760 }}>
-          <GlowBadge>Next-Gen Forecasting Platform</GlowBadge>
-          <h1 style={{
-            fontSize: "clamp(32px, 5vw, 58px)", fontWeight: 900, margin: "24px 0 20px",
-            color: COLORS.text.primary, lineHeight: 1.1, letterSpacing: "-0.03em",
-          }}>
-            <span style={{ color: COLORS.primary }}>SmartX</span>
-            <span style={{ color: COLORS.secondary }}>Sense</span>
-          </h1>
-          <p style={{ fontSize: 20, color: COLORS.text.secondary, maxWidth: 560, margin: "0 auto 16px", lineHeight: 1.6 }}>
-            Explainable Hybrid Demand Forecasting for Retail &amp; Electricity Systems
-          </p>
-          <p style={{ fontSize: 15, color: COLORS.text.muted, maxWidth: 520, margin: "0 auto 40px", lineHeight: 1.7 }}>
-            Harness the power of interpretable AI to predict demand with precision — from store shelves to smart grids. Understand not just <em>what</em> will happen, but <em>why</em>.
-          </p>
-          <div style={{ display: "flex", gap: 12, justifyContent: "center", flexWrap: "wrap" }}>
-            <button onClick={() => setActive("dashboard")} style={{
-              background: `linear-gradient(135deg, ${COLORS.primary}, ${COLORS.secondary})`,
-              border: "none", borderRadius: 12, padding: "14px 32px", color: "#fff",
-              fontWeight: 700, fontSize: 15, cursor: "pointer", transition: "all 0.2s",
-            }}
-              onMouseEnter={e => { e.currentTarget.style.transform = "scale(1.04)"; }}
-              onMouseLeave={e => { e.currentTarget.style.transform = "scale(1)"; }}
-            >
-              Open Dashboard →
-            </button>
-            <button onClick={() => setActive("xai")} style={{
-              background: "transparent", border: `1px solid ${COLORS.bg.border}`,
-              borderRadius: 12, padding: "14px 32px", color: COLORS.text.primary,
-              fontWeight: 600, fontSize: 15, cursor: "pointer", transition: "all 0.2s",
-            }}>
-              Explore Explainability
-            </button>
-          </div>
+    <div style={{ fontFamily: THEME.font.sans, padding: "40px 32px", maxWidth: 1100, margin: "0 auto" }}>
+      <div style={{ textAlign: "center", padding: "48px 0 56px", borderBottom: `1px solid ${THEME.bg.border}` }}>
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 6, padding: "3px 10px", background: THEME.accent.primarySubtle, border: `1px solid ${THEME.accent.primaryBorder}`, borderRadius: THEME.radius.full, color: THEME.accent.primaryLight, fontSize: 12, fontWeight: 600, marginBottom: 20 }}>
+          <Activity size={13} />
+          <span>Explainable Hybrid Demand Forecasting</span>
         </div>
-
-        {/* Decorative capability chips (hidden on small layouts; marketing-safe labels only) */}
-        {[
-          { label: "Domains", val: "2", top: "15%", left: "5%", c: COLORS.success },
-          { label: "Model Families", val: "8", top: "25%", right: "4%", c: COLORS.primary },
-          { label: "XAI", val: "SHAP/LIME", bottom: "20%", left: "3%", c: COLORS.secondary },
-          { label: "Storage", val: "File Artifacts", bottom: "30%", right: "3%", c: COLORS.warning },
-        ].map((b, i) => (
-          <div key={i} style={{
-            position: "absolute", ...b, background: COLORS.bg.card,
-            border: `1px solid ${b.c}44`, borderRadius: 14, padding: "10px 16px",
-            textAlign: "center", zIndex: 1, display: "none",
-          }}>
-            <div style={{ fontSize: 11, color: COLORS.text.muted, textTransform: "uppercase", letterSpacing: "0.06em" }}>{b.label}</div>
-            <div style={{ fontSize: 18, fontWeight: 800, color: b.c, fontFamily: "'Space Mono', monospace" }}>{b.val}</div>
-          </div>
-        ))}
+        <h1 style={{ fontSize: 40, fontWeight: 800, color: THEME.text.primary, letterSpacing: "-0.03em", margin: "0 0 16px", lineHeight: 1.15 }}>
+          Predict demand with precision.<br />Understand why it happens.
+        </h1>
+        <p style={{ fontSize: 16, color: THEME.text.secondary, maxWidth: 640, margin: "0 auto 32px", lineHeight: 1.6 }}>
+          A unified time-series platform for Retail inventory and Electricity grid systems. Evaluates statistical baselines and deep neural models with transparent feature attribution.
+        </p>
+        <div style={{ display: "flex", gap: 12, justifyContent: "center", flexWrap: "wrap" }}>
+          <button
+            onClick={() => setActive("dashboard")}
+            style={{ ...STYLES.btnPrimary, padding: "10px 22px", fontSize: 14 }}
+          >
+            <span>Open Dashboard</span>
+            <ArrowRight size={15} />
+          </button>
+          <button
+            onClick={() => setActive("forecasting")}
+            style={{ ...STYLES.btnSecondary, padding: "10px 22px", fontSize: 14 }}
+          >
+            Forecasting Workspace
+          </button>
+        </div>
       </div>
 
-      {/* Product capability bar — not live telemetry */}
-      <div style={{
-        display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))",
-        gap: 1, background: COLORS.bg.border, borderTop: `1px solid ${COLORS.bg.border}`, borderBottom: `1px solid ${COLORS.bg.border}`,
-      }}>
-        {[
-          { label: "Domains", val: "Retail + Electricity" },
-          { label: "Core Models", val: "RF · XGB · ARIMA · Hybrid" },
-          { label: "Explainability", val: "SHAP + LIME" },
-          { label: "Workflow", val: "Upload → Forecast → Export" },
-        ].map((s, i) => (
-          <div key={i} style={{ background: COLORS.bg.dark, padding: "22px 24px", textAlign: "center" }}>
-            <div style={{ fontSize: 18, fontWeight: 900, color: COLORS.primary, fontFamily: "'Space Mono', monospace" }}>{s.val}</div>
-            <div style={{ fontSize: 12, color: COLORS.text.muted, marginTop: 4, textTransform: "uppercase", letterSpacing: "0.06em" }}>{s.label}</div>
-          </div>
-        ))}
+      <div style={{ padding: "48px 0" }}>
+        <div style={{ marginBottom: 28 }}>
+          <h2 style={{ fontSize: 20, fontWeight: 700, color: THEME.text.primary, margin: "0 0 6px" }}>Platform Capabilities</h2>
+          <p style={{ fontSize: 13, color: THEME.text.secondary, margin: 0 }}>Core architectures powering transparent demand intelligence.</p>
+        </div>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))", gap: 16 }}>
+          {features.map((f, i) => {
+            const Icon = f.icon;
+            return (
+              <div
+                key={i}
+                style={{
+                  background: THEME.bg.surface,
+                  border: `1px solid ${THEME.bg.border}`,
+                  borderRadius: THEME.radius.lg,
+                  padding: 20,
+                  transition: THEME.transition,
+                }}
+              >
+                <div style={{
+                  width: 34,
+                  height: 34,
+                  borderRadius: THEME.radius.md,
+                  background: THEME.accent.primarySubtle,
+                  border: `1px solid ${THEME.accent.primaryBorder}`,
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  color: THEME.accent.primaryLight,
+                  marginBottom: 14,
+                }}>
+                  <Icon size={18} strokeWidth={2} />
+                </div>
+                <h3 style={{ fontSize: 15, fontWeight: 600, color: THEME.text.primary, margin: "0 0 6px" }}>{f.title}</h3>
+                <p style={{ fontSize: 13, color: THEME.text.secondary, margin: 0, lineHeight: 1.55 }}>{f.desc}</p>
+              </div>
+            );
+          })}
+        </div>
       </div>
 
-      {/* Features */}
-      <div style={{ padding: "60px 40px" }}>
-        <div style={{ textAlign: "center", marginBottom: 48 }}>
-          <h2 style={{ fontSize: 32, fontWeight: 900, color: COLORS.text.primary, margin: "0 0 12px", letterSpacing: "-0.03em" }}>Platform Capabilities</h2>
-          <p style={{ color: COLORS.text.secondary, fontSize: 16 }}>Everything you need for intelligent demand planning</p>
+      <div style={{ padding: "32px 0 48px", borderTop: `1px solid ${THEME.bg.border}` }}>
+        <div style={{ marginBottom: 24 }}>
+          <h2 style={{ fontSize: 20, fontWeight: 700, color: THEME.text.primary, margin: "0 0 6px" }}>Why Explainable AI?</h2>
+          <p style={{ fontSize: 13, color: THEME.text.secondary, margin: 0 }}>Black-box models create operational risk. SmartXSense provides transparent attribution.</p>
         </div>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: 20, maxWidth: 1000, margin: "0 auto" }}>
-          {features.map((f, i) => (
-            <div key={i} style={{
-              background: COLORS.bg.card, border: `1px solid ${COLORS.bg.border}`, borderRadius: 16,
-              padding: "24px 24px", transition: "all 0.2s", cursor: "default",
-            }}
-              onMouseEnter={e => { e.currentTarget.style.borderColor = `${COLORS.primary}66`; e.currentTarget.style.transform = "translateY(-3px)"; }}
-              onMouseLeave={e => { e.currentTarget.style.borderColor = COLORS.bg.border; e.currentTarget.style.transform = "translateY(0)"; }}
-            >
-              <div style={{ fontSize: 32, marginBottom: 14 }}>{f.icon}</div>
-              <h3 style={{ fontSize: 16, fontWeight: 700, color: COLORS.text.primary, margin: "0 0 8px" }}>{f.title}</h3>
-              <p style={{ fontSize: 14, color: COLORS.text.secondary, margin: 0, lineHeight: 1.6 }}>{f.desc}</p>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 16 }}>
+          {[
+            { title: "Regulatory Compliance", desc: "Audit trails meeting transparency requirements for enterprise decisioning.", color: THEME.accent.primaryLight },
+            { title: "Stakeholder Trust", desc: "Operations and finance teams act confidently when drivers are visible.", color: THEME.semantic.success },
+            { title: "Rapid Debugging", desc: "Quickly detect data drift, spurious correlation, or schema issues.", color: THEME.semantic.warning },
+            { title: "Domain Alignment", desc: "Allows domain experts to sanity-check model reasoning against business logic.", color: THEME.semantic.info },
+          ].map((b, i) => (
+            <div key={i} style={{ background: THEME.bg.surface, border: `1px solid ${THEME.bg.border}`, borderLeft: `3px solid ${b.color}`, borderRadius: THEME.radius.md, padding: 16 }}>
+              <h4 style={{ color: THEME.text.primary, fontSize: 14, fontWeight: 600, margin: "0 0 6px" }}>{b.title}</h4>
+              <p style={{ color: THEME.text.secondary, fontSize: 12, margin: 0, lineHeight: 1.5 }}>{b.desc}</p>
             </div>
           ))}
-        </div>
-      </div>
-
-      {/* Benefits of XAI */}
-      <div style={{ background: COLORS.bg.card, padding: "60px 40px", borderTop: `1px solid ${COLORS.bg.border}` }}>
-        <div style={{ maxWidth: 900, margin: "0 auto" }}>
-          <h2 style={{ fontSize: 28, fontWeight: 900, color: COLORS.text.primary, textAlign: "center", margin: "0 0 12px" }}>Why Explainable AI?</h2>
-          <p style={{ color: COLORS.text.secondary, textAlign: "center", fontSize: 15, marginBottom: 40 }}>Black boxes breed distrust. SmartXSense shows its work.</p>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: 24 }}>
-            {[
-              { title: "Regulatory Compliance", desc: "Meet GDPR, EU AI Act, and sector-specific requirements for model transparency", color: COLORS.primary },
-              { title: "Stakeholder Trust", desc: "Operations and finance teams act confidently when they understand the rationale", color: COLORS.secondary },
-              { title: "Faster Debugging", desc: "Quickly identify data drift, spurious correlations, or model degradation", color: COLORS.success },
-              { title: "Domain Integration", desc: "Human experts validate and override predictions with context the model lacks", color: COLORS.warning },
-            ].map((b, i) => (
-              <div key={i} style={{ borderLeft: `3px solid ${b.color}`, paddingLeft: 20 }}>
-                <h4 style={{ color: b.color, fontSize: 15, fontWeight: 700, margin: "0 0 8px" }}>{b.title}</h4>
-                <p style={{ color: COLORS.text.secondary, fontSize: 13, margin: 0, lineHeight: 1.6 }}>{b.desc}</p>
-              </div>
-            ))}
-          </div>
         </div>
       </div>
     </div>
   );
 };
 
-// ─── Main App ──────────────────────────────────────────────────────────────────
 export default function App() {
   const [active, setActive] = useState("home");
+  const [forecastingDomain, setForecastingDomain] = useState("retail");
+  const [forecastingTab, setForecastingTab] = useState("forecast");
   const [collapsed, setCollapsed] = useState(false);
   const [showNotifs, setShowNotifs] = useState(false);
   const [loading, setLoading] = useState(true);
   const [user, setUser] = useState(null);
   const [accessToken, setAccessToken] = useState(() => window.localStorage.getItem('smartxsense_access_token'));
   const [loginError, setLoginError] = useState(null);
+
+  // Routing, hash synchronization and deep links
+  useEffect(() => {
+    const applyLocationRoute = () => {
+      const hash = window.location.hash ? window.location.hash.replace(/^#\/?/, '').trim() : '';
+      const path = window.location.pathname ? window.location.pathname.replace(/^\//, '').trim() : '';
+      const target = hash || path;
+      if (!target) return;
+
+      const [route, queryStr] = target.split('?');
+      const normalized = route.toLowerCase();
+      const params = new URLSearchParams(queryStr || '');
+      const domainParam = params.get('domain');
+      const tabParam = params.get('tab');
+
+      if (normalized === 'retail') {
+        setActive('forecasting');
+        setForecastingDomain('retail');
+        setForecastingTab('workspace');
+      } else if (normalized === 'electricity') {
+        setActive('forecasting');
+        setForecastingDomain('electricity');
+        setForecastingTab('workspace');
+      } else if (normalized === 'forecast' || normalized === 'forecasting') {
+        setActive('forecasting');
+        if (domainParam === 'electricity' || domainParam === 'retail') {
+          setForecastingDomain(domainParam);
+        }
+        if (tabParam) setForecastingTab(tabParam);
+      } else if (normalized === 'datasets' || normalized === 'dataset-management') {
+        setActive('forecasting');
+        setForecastingTab('datasets');
+        if (domainParam === 'electricity' || domainParam === 'retail') {
+          setForecastingDomain(domainParam);
+        }
+      } else if (normalized === 'history' || normalized === 'forecast-history') {
+        setActive('forecasting');
+        setForecastingTab('history');
+        if (domainParam === 'electricity' || domainParam === 'retail') {
+          setForecastingDomain(domainParam);
+        }
+      } else if (normalized === 'xai' || normalized === 'explainability') {
+        setActive('xai');
+      } else if (['home', 'dashboard', 'models', 'reports', 'settings'].includes(normalized)) {
+        setActive(normalized);
+      }
+    };
+
+    applyLocationRoute();
+    window.addEventListener('hashchange', applyLocationRoute);
+    return () => window.removeEventListener('hashchange', applyLocationRoute);
+  }, []);
+
+  const handleNavigate = (pageId, options = {}) => {
+    let targetPage = pageId;
+    let targetDomain = options.domain || forecastingDomain;
+    let targetTab = options.tab;
+
+    if (pageId === 'retail') {
+      targetPage = 'forecasting';
+      targetDomain = 'retail';
+      targetTab = targetTab || 'workspace';
+    } else if (pageId === 'electricity') {
+      targetPage = 'forecasting';
+      targetDomain = 'electricity';
+      targetTab = targetTab || 'workspace';
+    } else if (pageId === 'forecast') {
+      targetPage = 'forecasting';
+      targetTab = targetTab || 'workspace';
+    } else if (pageId === 'datasets') {
+      targetPage = 'forecasting';
+      targetTab = 'datasets';
+    } else if (pageId === 'history') {
+      targetPage = 'forecasting';
+      targetTab = 'history';
+    } else if (pageId === 'forecasting') {
+      targetTab = targetTab || forecastingTab || 'workspace';
+    }
+
+    if (targetDomain) setForecastingDomain(targetDomain);
+    if (targetTab) setForecastingTab(targetTab);
+    setActive(targetPage);
+
+    const hashSuffix = targetTab && targetTab !== 'workspace' && targetTab !== 'forecast' ? `?tab=${targetTab}` : '';
+    const desiredHash = `#${targetPage}${hashSuffix}`;
+    if (window.location.hash !== desiredHash) {
+      window.location.hash = desiredHash;
+    }
+  };
+
+  const handleTabChange = (tab) => {
+    setForecastingTab(tab);
+    setActive('forecasting');
+    const hashSuffix = tab && tab !== 'workspace' && tab !== 'forecast' ? `?tab=${tab}` : '';
+    const desiredHash = `#forecasting${hashSuffix}`;
+    if (window.location.hash !== desiredHash) {
+      window.location.hash = desiredHash;
+    }
+  };
 
   useEffect(() => {
     // Loading animation
@@ -436,25 +692,42 @@ export default function App() {
   };
 
   // Loading screen
-  if (loading) return (
+    if (loading) return (
     <div style={{
-      minHeight: "100vh", background: COLORS.bg.dark, display: "flex", flexDirection: "column",
-      alignItems: "center", justifyContent: "center", fontFamily: "'Space Grotesk', sans-serif",
+      minHeight: "100vh",
+      background: THEME.bg.canvas,
+      display: "flex",
+      flexDirection: "column",
+      alignItems: "center",
+      justifyContent: "center",
+      fontFamily: THEME.font.sans,
     }}>
-      <div style={{ fontSize: 48, marginBottom: 24, animation: "spin 2s linear infinite" }}>⚡</div>
-      <div style={{ fontSize: 28, fontWeight: 900, color: COLORS.text.primary }}>
-        <span style={{ color: COLORS.primary }}>SmartX</span><span style={{ color: COLORS.secondary }}>Sense</span>
+      <div style={{
+        width: 40,
+        height: 40,
+        borderRadius: THEME.radius.md,
+        background: THEME.accent.primarySubtle,
+        border: `1px solid ${THEME.accent.primaryBorder}`,
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        color: THEME.accent.primaryLight,
+        marginBottom: 14,
+      }}>
+        <Activity size={22} strokeWidth={2.2} />
       </div>
-      <div style={{ fontSize: 14, color: COLORS.text.muted, marginTop: 8 }}>Loading forecasting platform…</div>
-      <div style={{ marginTop: 32, width: 200, height: 3, background: COLORS.bg.border, borderRadius: 3, overflow: "hidden" }}>
+      <div style={{ fontSize: 16, fontWeight: 700, color: THEME.text.primary, letterSpacing: "-0.01em" }}>
+        SmartXSense
+      </div>
+      <div style={{ fontSize: 12, color: THEME.text.muted, marginTop: 4 }}>Loading workspace...</div>
+      <div style={{ marginTop: 20, width: 120, height: 2, background: THEME.bg.border, borderRadius: 2, overflow: "hidden" }}>
         <div style={{
-          height: "100%", borderRadius: 3,
-          background: `linear-gradient(90deg, ${COLORS.primary}, ${COLORS.secondary})`,
+          height: "100%",
+          background: THEME.accent.primaryLight,
           animation: "load 1.2s ease-out forwards",
         }} />
       </div>
       <style>{`
-        @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
         @keyframes load { from { width: 0%; } to { width: 100%; } }
       `}</style>
     </div>
@@ -466,11 +739,68 @@ export default function App() {
   const isHome = active === "home";
 
   const pageComponents = {
-    home: <HomePage setActive={setActive} />,
-    dashboard: <OverviewDashboard onNavigate={setActive} />,
-    retail: <ForecastDashboard initialDomain="retail" userRole={user?.role} accessToken={accessToken} />,
-    electricity: <ForecastDashboard initialDomain="electricity" userRole={user?.role} accessToken={accessToken} />,
-    forecast: <ForecastDashboard initialDomain="retail" userRole={user?.role} accessToken={accessToken} />,
+    home: <HomePage setActive={handleNavigate} />,
+    dashboard: <OverviewDashboard onNavigate={handleNavigate} />,
+    forecasting: (
+      <ForecastDashboard
+        initialDomain={forecastingDomain}
+        initialTab={forecastingTab}
+        onTabChange={handleTabChange}
+        onDomainChange={setForecastingDomain}
+        userRole={user?.role}
+        accessToken={accessToken}
+      />
+    ),
+    datasets: (
+      <ForecastDashboard
+        initialDomain={forecastingDomain}
+        initialTab="datasets"
+        onTabChange={handleTabChange}
+        onDomainChange={setForecastingDomain}
+        userRole={user?.role}
+        accessToken={accessToken}
+      />
+    ),
+    history: (
+      <ForecastDashboard
+        initialDomain={forecastingDomain}
+        initialTab="history"
+        onTabChange={handleTabChange}
+        onDomainChange={setForecastingDomain}
+        userRole={user?.role}
+        accessToken={accessToken}
+      />
+    ),
+    retail: (
+      <ForecastDashboard
+        initialDomain="retail"
+        initialTab="forecast"
+        onTabChange={handleTabChange}
+        onDomainChange={setForecastingDomain}
+        userRole={user?.role}
+        accessToken={accessToken}
+      />
+    ),
+    electricity: (
+      <ForecastDashboard
+        initialDomain="electricity"
+        initialTab="forecast"
+        onTabChange={handleTabChange}
+        onDomainChange={setForecastingDomain}
+        userRole={user?.role}
+        accessToken={accessToken}
+      />
+    ),
+    forecast: (
+      <ForecastDashboard
+        initialDomain={forecastingDomain}
+        initialTab="forecast"
+        onTabChange={handleTabChange}
+        onDomainChange={setForecastingDomain}
+        userRole={user?.role}
+        accessToken={accessToken}
+      />
+    ),
     xai: <ExplainabilityPage />,
     models: <ModelsCatalogPage />,
     reports: <ReportsPage />,
@@ -478,19 +808,19 @@ export default function App() {
   };
 
   return (
-    <div style={{ minHeight: "100vh", background: COLORS.bg.dark, fontFamily: "'Space Grotesk', sans-serif", color: COLORS.text.primary }}>
+    <div style={{ minHeight: "100vh", background: THEME.bg.canvas, fontFamily: "'Space Grotesk', sans-serif", color: THEME.text.primary }}>
       <style>{`
         @import url('https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;600;700;900&family=Space+Mono:wght@400;700&display=swap');
         * { box-sizing: border-box; }
         ::-webkit-scrollbar { width: 6px; }
-        ::-webkit-scrollbar-track { background: ${COLORS.bg.dark}; }
-        ::-webkit-scrollbar-thumb { background: ${COLORS.bg.border}; border-radius: 3px; }
+        ::-webkit-scrollbar-track { background: ${THEME.bg.canvas}; }
+        ::-webkit-scrollbar-thumb { background: ${THEME.bg.borderSubtle}; border-radius: 3px; }
         input[type=range] { cursor: pointer; }
-        select option { background: ${COLORS.bg.card}; }
+        select option { background: ${THEME.bg.surface}; }
       `}</style>
 
       {/* Sidebar */}
-      <Sidebar active={active} setActive={setActive} collapsed={collapsed} setCollapsed={setCollapsed} />
+      <Sidebar active={active} setActive={handleNavigate} collapsed={collapsed} setCollapsed={setCollapsed} />
 
       {/* Main Content */}
       <div style={{ marginLeft: sideW, transition: "margin-left 0.3s ease", minHeight: "100vh" }}>

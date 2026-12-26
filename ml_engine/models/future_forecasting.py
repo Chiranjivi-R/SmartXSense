@@ -66,6 +66,86 @@ DOMAIN_ROLLING_WINDOWS = {
     "electricity": (24, 168),
 }
 
+FREQ_LAGS: dict[str, tuple[int, ...]] = {
+    "15min": (1, 4, 96, 672),
+    "30min": (1, 2, 48, 336),
+    "h": (1, 24, 48, 168),
+    "D": (1, 7, 14, 28),
+    "W": (1, 4, 12, 52),
+    "MS": (1, 3, 6, 12),
+}
+
+FREQ_ROLLING_WINDOWS: dict[str, tuple[int, ...]] = {
+    "15min": (4, 96),
+    "30min": (2, 48),
+    "h": (24, 168),
+    "D": (7, 14, 28),
+    "W": (4, 12),
+    "MS": (3, 6, 12),
+}
+
+
+def resolve_runtime_frequency(
+    domain: str,
+    *,
+    features_dir: Path | str | None = None,
+    history_df: pd.DataFrame | None = None,
+) -> str:
+    """Resolve actual frequency ('15min', '30min', 'h', 'D', 'W', 'MS') from artifact metadata or timestamps."""
+    import json
+    from pathlib import Path
+
+    if features_dir is not None:
+        meta_path = Path(features_dir) / "metadata.json"
+        if meta_path.exists():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                det_freq = (
+                    (meta.get("report") or meta.get("preparation_report") or {}).get("detected_frequency")
+                    or meta.get("detected_frequency")
+                )
+                if det_freq in FREQ_LAGS:
+                    return str(det_freq)
+            except Exception:
+                pass
+    if domain == "electricity" and history_df is not None and "timestamp" in history_df.columns and len(history_df) >= 3:
+        try:
+            from ml_engine.features.electricity import infer_electricity_frequency
+            inf_freq = infer_electricity_frequency(history_df["timestamp"])
+            if inf_freq in FREQ_LAGS:
+                return inf_freq
+        except Exception:
+            pass
+    return DOMAIN_FREQUENCY.get(domain, "D")
+
+
+def resolve_lags_and_windows(
+    domain: str,
+    freq: str,
+    *,
+    feature_columns: list[str] | tuple[str, ...] | None = None,
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Resolve exact lags and rolling windows needed by trained models and frequency."""
+    lags = set(FREQ_LAGS.get(freq, DOMAIN_LAGS.get(domain, (1, 7, 14, 28))))
+    windows = set(FREQ_ROLLING_WINDOWS.get(freq, DOMAIN_ROLLING_WINDOWS.get(domain, (7, 14, 28))))
+    if feature_columns:
+        lags_from_cols: set[int] = set()
+        wins_from_cols: set[int] = set()
+        for col in feature_columns:
+            if col.startswith("lag_"):
+                suffix = col[4:]
+                if suffix.isdigit():
+                    lags_from_cols.add(int(suffix))
+            elif col.startswith("rolling_mean_") or col.startswith("rolling_std_"):
+                suffix = col.rsplit("_", 1)[-1]
+                if suffix.isdigit():
+                    wins_from_cols.add(int(suffix))
+        if lags_from_cols:
+            lags = lags_from_cols
+        if wins_from_cols:
+            windows = wins_from_cols
+    return tuple(sorted(lags)), tuple(sorted(windows))
+
 DETERMINISTIC_CALENDAR_FEATURES = {
     "retail": (
         "year",
@@ -222,9 +302,11 @@ def _lag_rolling_from_history(
     target_history: list[float],
     *,
     domain: str,
+    frequency: str | None = None,
+    feature_columns: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, float]:
-    lags = DOMAIN_LAGS[domain]
-    windows = DOMAIN_ROLLING_WINDOWS[domain]
+    freq = frequency or DOMAIN_FREQUENCY.get(domain, "D")
+    lags, windows = resolve_lags_and_windows(domain, freq, feature_columns=feature_columns)
     values: dict[str, float] = {}
     n = len(target_history)
 
@@ -354,7 +436,7 @@ def build_future_feature_frame(
         raise FutureForecastError(f"Unsupported domain '{domain}'")
 
     last_ts = pd.Timestamp(history_df["timestamp"].iloc[-1])
-    freq = DOMAIN_FREQUENCY[domain]
+    freq = resolve_runtime_frequency(domain, history_df=history_df)
     future_timestamps = pd.date_range(last_ts + pd.tseries.frequencies.to_offset(freq), periods=horizon, freq=freq, tz="UTC")
 
     base = history_df.iloc[-1].to_dict()
@@ -373,7 +455,7 @@ def build_future_feature_frame(
         row = dict(base)
         row["timestamp"] = ts
         row.update(_calendar_features_for_timestamp(ts, domain, region=region))
-        row.update(_lag_rolling_from_history(target_history, domain=domain))
+        row.update(_lag_rolling_from_history(target_history, domain=domain, frequency=freq, feature_columns=list(history_df.columns)))
 
         # Deterministic payday_week
         if "payday_week" in history_df.columns:
@@ -464,7 +546,7 @@ def recursive_tabular_future_forecast(
     """Recursive one-step-ahead future forecasts for RF / XGBoost."""
     domain = domain.lower().strip()
     last_ts = pd.Timestamp(history_df["timestamp"].iloc[-1])
-    freq = DOMAIN_FREQUENCY[domain]
+    freq = resolve_runtime_frequency(domain, history_df=history_df)
     offset = pd.tseries.frequencies.to_offset(freq)
 
     base = history_df.iloc[-1].to_dict()
@@ -524,7 +606,7 @@ def recursive_tabular_future_forecast(
         row = dict(base)
         row["timestamp"] = current_ts
         row.update(_calendar_features_for_timestamp(current_ts, domain, region=region))
-        row.update(_lag_rolling_from_history(target_history, domain=domain))
+        row.update(_lag_rolling_from_history(target_history, domain=domain, frequency=freq, feature_columns=list(history_df.columns)))
         row[target_column] = np.nan
 
         # Deterministic payday_week
@@ -648,7 +730,7 @@ def arima_future_forecast(
         raise FutureForecastError("ARIMA model must be fitted before future forecasting")
 
     last_ts = pd.Timestamp(history_df["timestamp"].iloc[-1])
-    freq = DOMAIN_FREQUENCY[domain]
+    freq = resolve_runtime_frequency(domain, history_df=history_df)
     future_timestamps = pd.date_range(
         last_ts + pd.tseries.frequencies.to_offset(freq),
         periods=horizon,
@@ -855,15 +937,23 @@ def generate_future_forecast(
     if not (timestamps[0] > pd.Timestamp(history_df["timestamp"].iloc[-1])):
         raise FutureForecastError("First future timestamp must follow the last historical timestamp")
 
+    tail_len = min(len(history_df), 30)
+    tail_df = history_df.tail(tail_len)
+    historical_tail = [
+        {"timestamp": str(row["timestamp"]), "actual": float(row[target_column])}
+        for _, row in tail_df.iterrows()
+    ]
+
     return {
         "forecast_type": "future",
         "domain": domain,
         "model": model_key,
         "target": target_column,
         "horizon": horizon,
-        "frequency": DOMAIN_FREQUENCY[domain],
+        "frequency": resolve_runtime_frequency(domain, features_dir=features_dir, history_df=history_df),
         "last_historical_timestamp": last_historical_timestamp,
         "exogenous_policy": exogenous_policy,
         "predictions": predictions,
         "prediction_count": len(predictions),
+        "historical_tail": historical_tail,
     }

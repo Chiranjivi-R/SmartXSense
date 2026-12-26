@@ -1,7 +1,10 @@
 """Forecasting API routes for training, prediction, and validation-based model comparison."""
 
 from flask import jsonify, request
+from flask_jwt_extended import get_jwt_identity, jwt_required
 
+from ...services.auth_service import AuthError, current_user
+from ...services.dataset_service import DatasetError
 from ...services.ml_service import (
     MLError,
     compare_service,
@@ -9,6 +12,7 @@ from ...services.ml_service import (
     forecast_service,
     future_forecast_service,
     get_history_run_service,
+    get_latest_forecast_service,
     list_history_service,
 )
 from . import forecasting_bp
@@ -32,14 +36,26 @@ def module_status():
 
 @forecasting_bp.post("/train")
 @forecasting_bp.post("/forecast")
+@jwt_required(optional=True)
 def forecast_route():
     try:
         payload = request.get_json(silent=True)
         if payload is None:
             raise MLError("Invalid or missing JSON payload")
 
+        user_id = None
+        identity = get_jwt_identity()
+        if identity:
+            try:
+                user_id = current_user(identity).user_id
+            except AuthError:
+                pass
+        payload["user_id"] = user_id
+
         result = forecast_service(payload)
         return jsonify({"status": "success", "code": 200, "data": result}), 200
+    except DatasetError as err:
+        return jsonify({"status": "error", "code": err.code, "message": err.message}), err.code
     except MLError as err:
         return _error_response(err)
     except Exception as e:
@@ -49,32 +65,60 @@ def forecast_route():
 
 
 @forecasting_bp.post("/future")
+@jwt_required(optional=True)
 def future_forecast_route():
     try:
         payload = request.get_json(silent=True)
         if payload is None:
             raise MLError("Invalid or missing JSON payload")
 
+        user_id = None
+        identity = get_jwt_identity()
+        if identity:
+            try:
+                user_id = current_user(identity).user_id
+            except AuthError:
+                pass
+        payload["user_id"] = user_id
+
         result = future_forecast_service(payload)
         return jsonify({"status": "success", "code": 200, "data": result}), 200
+    except DatasetError as err:
+        return jsonify({"status": "error", "code": err.code, "message": err.message}), err.code
     except MLError as err:
         return _error_response(err)
-    except Exception:
+    except Exception as e:
+        import logging
+        logging.getLogger(__name__).exception("Future forecast route error: %s", e)
         return _internal_error()
 
 
 @forecasting_bp.post("/compare")
+@jwt_required(optional=True)
 def compare_route():
     try:
         payload = request.get_json(silent=True)
         if payload is None:
             raise MLError("Invalid or missing JSON payload")
 
+        user_id = None
+        identity = get_jwt_identity()
+        if identity:
+            try:
+                user_id = current_user(identity).user_id
+            except AuthError:
+                pass
+        payload["user_id"] = user_id
+
         result = compare_service(payload)
         return jsonify({"status": "success", "code": 200, "data": result}), 200
+    except DatasetError as err:
+        return jsonify({"status": "error", "code": err.code, "message": err.message}), err.code
     except MLError as err:
         return _error_response(err)
-    except Exception:
+    except Exception as e:
+        import logging
+        logging.getLogger(__name__).exception("Compare route error: %s", e)
         return _internal_error()
 
 
@@ -112,4 +156,39 @@ def history_delete_route(run_id: str):
     except MLError as err:
         return _error_response(err)
     except Exception:
+        return _internal_error()
+
+
+@forecasting_bp.get("/datasets/<dataset_id>/latest")
+@jwt_required(optional=True)
+def get_latest_forecast_route(dataset_id: str):
+    """Return the latest cached forecast response for a dataset without re-running ML pipelines."""
+    try:
+        user_id = None
+        identity = get_jwt_identity()
+        if identity:
+            try:
+                user_id = current_user(identity).user_id
+            except AuthError:
+                pass
+
+        model = request.args.get("model")
+        location = request.args.get("location")
+        domain = request.args.get("domain")
+
+        result = get_latest_forecast_service(
+            dataset_id=dataset_id,
+            user_id=user_id,
+            model=model,
+            location=location,
+            domain=domain,
+        )
+        return jsonify({"status": "success", "code": 200, "data": result}), 200
+    except DatasetError as err:
+        return jsonify({"status": "error", "code": err.code, "message": err.message}), err.code
+    except MLError as err:
+        return _error_response(err)
+    except Exception as e:
+        import logging
+        logging.getLogger(__name__).exception("Latest forecast route error: %s", e)
         return _internal_error()

@@ -133,12 +133,18 @@ def profile_dataset_for_applicability(
             if not mode_diff.empty:
                 td = mode_diff.iloc[0]
                 secs = td.total_seconds()
-                if 3500 <= secs <= 3700:
+                if 800 <= secs <= 1000:
+                    detected_freq = "15min"
+                elif 1700 <= secs <= 1900:
+                    detected_freq = "30min"
+                elif 3500 <= secs <= 3700:
                     detected_freq = "h"
                 elif 86000 <= secs <= 87000:
                     detected_freq = "D"
                 elif 600000 <= secs <= 610000:
                     detected_freq = "W"
+                elif 2400000 <= secs <= 2700000:
+                    detected_freq = "MS"
                 else:
                     detected_freq = str(td)
             else:

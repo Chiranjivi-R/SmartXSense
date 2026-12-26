@@ -9,9 +9,13 @@
     "build": "vite build",
     "lint": "eslint .",
     "preview": "vite preview",
-    "test:export": "node --test src/utils/forecastExport.test.js"
+    "test": "node --test src/utils/*.test.js",
+    "test:nav": "node --test src/utils/navigationRouting.test.js",
+    "test:export": "node --test src/utils/forecastExport.test.js",
+    "test:latest": "node --test src/utils/latestForecastRetrieval.test.js"
   },
   "dependencies": {
+    "lucide-react": "^1.70.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "recharts": "^2.12.7"

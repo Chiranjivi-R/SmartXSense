@@ -193,6 +193,11 @@ def prepare_dynamic_dataset(
     dedup_df = filtered_df.drop_duplicates().copy()
     cleaned_row_count_after_dedup = len(dedup_df)
 
+    # Step 2b: Electricity timestamp normalization (combine separate Year and Date before date parsing)
+    if domain_clean == "electricity":
+        from ml_engine.preprocessing.schema import _combine_electricity_year
+        dedup_df = _combine_electricity_year(dedup_df)
+
     # Step 3: Missing Value Imputation & Invalid Row Removal
     from ml_engine.preprocessing.feature_discovery import discover_features_and_resolve_schema
     effective_explicit_target = target

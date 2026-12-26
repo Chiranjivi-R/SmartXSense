@@ -10,9 +10,48 @@ export const DOMAIN_FEATURE_ARTIFACTS = {
 };
 
 export const FUTURE_HORIZON_PRESETS = {
-  retail: [7, 14, 30],
-  electricity: [24, 168, 720, 2160],
+  retail: [7, 14, 30, 60, 90],
+  electricity: [24, 48, 168, 336, 720],
 };
+
+export const FREQUENCY_HORIZON_PRESETS = {
+  '15min': [24, 96, 288, 672],
+  '30min': [12, 48, 144, 336],
+  h: [24, 48, 168, 336, 720],
+  hourly: [24, 48, 168, 336, 720],
+  D: [7, 14, 30, 60, 90],
+  daily: [7, 14, 30, 60, 90],
+  W: [4, 8, 12, 26, 52],
+  weekly: [4, 8, 12, 26, 52],
+  MS: [3, 6, 12, 24],
+  monthly: [3, 6, 12, 24],
+};
+
+export function formatHorizonPresetLabel(h, freq) {
+  if (freq === 'h' || freq === 'hourly') {
+    if (h === 24) return '24h (1d)';
+    if (h === 48) return '48h (2d)';
+    if (h === 168) return '7d (168h)';
+    if (h === 336) return '14d (336h)';
+    if (h === 720) return '30d (720h)';
+    return `${h}h`;
+  }
+  if (freq === '15min') return h === 96 ? '1d (96×15m)' : `${h}×15m`;
+  if (freq === '30min') return h === 48 ? '1d (48×30m)' : `${h}×30m`;
+  if (freq === 'W' || freq === 'weekly') return `${h}w`;
+  if (freq === 'MS' || freq === 'monthly') return `${h}m`;
+  return `${h}d`;
+}
+
+export function horizonStepLabel(freq, domain) {
+  if (freq === '15min') return '15-min steps';
+  if (freq === '30min') return '30-min steps';
+  if (freq === 'D' || freq === 'daily') return 'Daily steps';
+  if (freq === 'W' || freq === 'weekly') return 'Weekly steps';
+  if (freq === 'MS' || freq === 'monthly') return 'Monthly steps';
+  if (freq === 'h' || freq === 'hourly') return 'Hourly steps';
+  return domain === 'electricity' ? 'Hourly steps' : 'Daily steps';
+}
 
 export const FUTURE_SUPPORTED_MODELS = {
   retail: ['random_forest', 'xgboost', 'hybrid'],
@@ -31,13 +70,16 @@ async function parseJsonResponse(response) {
     );
   }
   if (!response.ok || data.status === 'error') {
-    const details = data.errors ? ` ${JSON.stringify(data.errors)}` : '';
     const baseMessage = data.message || `Request failed with status ${response.status}`;
-    // Include HTTP status code so the UI can display: "HTTP 500 — ..."
+    const schemaMsg = Array.isArray(data.errors?.schema) && data.errors.schema.length > 0 && data.errors.schema[0] !== baseMessage
+      ? ` ${data.errors.schema[0]}`
+      : '';
+    const hint = data.errors?.actionable_hint ? ` ${data.errors.actionable_hint}` : '';
     const statusPrefix = !response.ok ? `HTTP ${response.status} — ` : '';
-    const err = new Error(`${statusPrefix}${baseMessage}${details}`);
+    const err = new Error(`${statusPrefix}${baseMessage}${schemaMsg}${hint}`);
     err.status = response.status;
     err.data = data.data;
+    err.errors = data.errors;
     err.raw = data;
     throw err;
   }
@@ -153,25 +195,52 @@ export async function getDatasetDetail({ datasetId, accessToken, previewRows = 5
   return parseJsonResponse(response);
 }
 
-export async function profileDataset({ datasetId, domain, target, accessToken } = {}) {
-  const headers = { 'Content-Type': 'application/json' };
-  if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
-  const response = await fetch(`${API_BASE_URL}/api/v1/datasets/${datasetId}/profile`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ domain, target }),
+export async function deleteDataset({ datasetId, accessToken }) {
+  const response = await fetch(`${API_BASE_URL}/api/v1/datasets/${datasetId}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${accessToken}` },
   });
   return parseJsonResponse(response);
 }
 
-export async function validateDataset({ datasetId, domain, accessToken }) {
+const inFlightRequests = new Map();
+
+function deduplicatedFetch(cacheKey, fetchFn) {
+  if (inFlightRequests.has(cacheKey)) {
+    return inFlightRequests.get(cacheKey);
+  }
+  const promise = fetchFn().finally(() => {
+    inFlightRequests.delete(cacheKey);
+  });
+  inFlightRequests.set(cacheKey, promise);
+  return promise;
+}
+
+export async function profileDataset({ datasetId, domain, target, accessToken } = {}) {
+  const cacheKey = `prof_${datasetId}_${domain || ''}_${target || ''}`;
+  return deduplicatedFetch(cacheKey, async () => {
+    const headers = { 'Content-Type': 'application/json' };
+    if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
+    const response = await fetch(`${API_BASE_URL}/api/v1/datasets/${datasetId}/profile`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ domain, target }),
+    });
+    return parseJsonResponse(response);
+  });
+}
+
+export async function validateDataset({ datasetId, domain, accessToken, target, timeColumn }) {
+  const payload = { schema_type: `${domain}_v1`, strict_mode: true };
+  if (target) payload.target = target;
+  if (timeColumn) payload.time_column = timeColumn;
   const response = await fetch(`${API_BASE_URL}/api/v1/datasets/${datasetId}/validate`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${accessToken}`,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({ schema_type: `${domain}_v1`, strict_mode: true }),
+    body: JSON.stringify(payload),
   });
   return parseJsonResponse(response);
 }
@@ -182,6 +251,8 @@ export async function preprocessDataset({
   target,
   timeColumn,
   columnMapping,
+  location,
+  predictors,
 }) {
   const body = {
     generate_lags: false,
@@ -190,6 +261,8 @@ export async function preprocessDataset({
   if (target) body.target = target;
   if (timeColumn) body.time_column = timeColumn;
   if (columnMapping) body.column_mapping = columnMapping;
+  if (location) body.location = location;
+  if (Array.isArray(predictors) && predictors.length > 0) body.predictors = predictors;
 
   const response = await fetch(`${API_BASE_URL}/api/v1/datasets/${datasetId}/preprocess`, {
     method: 'POST',
@@ -203,16 +276,28 @@ export async function preprocessDataset({
 }
 
 export async function fetchDatasetGeography({ datasetId, geoFilters, location, accessToken } = {}) {
-  const headers = { 'Content-Type': 'application/json' };
-  if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
   const payload = { ...(geoFilters || {}) };
   if (location) payload.location = location;
-  const response = await fetch(`${API_BASE_URL}/api/v1/datasets/${datasetId}/geography`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(payload),
+  const cacheKey = `geo_${datasetId}_${JSON.stringify(payload)}`;
+  return deduplicatedFetch(cacheKey, async () => {
+    const headers = { 'Content-Type': 'application/json' };
+    if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
+    const response = await fetch(`${API_BASE_URL}/api/v1/datasets/${datasetId}/geography`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    });
+    return parseJsonResponse(response);
   });
-  return parseJsonResponse(response);
+}
+
+function getAuthHeaders(accessToken, extraHeaders = {}) {
+  const token = accessToken || (typeof window !== 'undefined' ? window.localStorage.getItem('smartxsense_access_token') : null);
+  const headers = { 'Content-Type': 'application/json', ...extraHeaders };
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+  return headers;
 }
 
 export async function runForecast({
@@ -226,6 +311,7 @@ export async function runForecast({
   predictionLimit = 100,
   selectionMethod,
   forceRetrain = false,
+  accessToken,
 }) {
   const isDemo = !datasetId || datasetId.startsWith('demo_');
   const targetFeaturesDir = featuresDir || (isDemo ? (DOMAIN_FEATURE_ARTIFACTS[domain] || DOMAIN_FEATURE_ARTIFACTS.retail) : undefined);
@@ -246,30 +332,60 @@ export async function runForecast({
   }
   const response = await fetch(`${API_BASE_URL}/api/v1/forecasting/forecast`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: getAuthHeaders(accessToken),
     body: JSON.stringify(body),
   });
   return parseJsonResponse(response);
 }
 
-export async function fetchForecastHistory({ domain, model, limit = 20 } = {}) {
+export async function fetchLatestForecast({ datasetId, model, location, domain, accessToken }) {
+  const targetDatasetId = datasetId || (domain === 'electricity' ? 'demo_electricity' : 'demo_retail');
+  const params = new URLSearchParams();
+  if (model && model !== 'auto_select') params.set('model', model);
+  if (location) params.set('location', location);
+  if (domain) params.set('domain', domain);
+
+  const qs = params.toString() ? `?${params.toString()}` : '';
+  const token = accessToken || (typeof window !== 'undefined' ? window.localStorage.getItem('smartxsense_access_token') : null);
+  const headers = {};
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+
+  const response = await fetch(
+    `${API_BASE_URL}/api/v1/forecasting/datasets/${encodeURIComponent(targetDatasetId)}/latest${qs}`,
+    {
+      method: 'GET',
+      headers,
+    }
+  );
+  return parseJsonResponse(response);
+}
+
+export async function fetchForecastHistory({ domain, model, limit = 20, accessToken } = {}) {
   const params = new URLSearchParams();
   if (domain) params.set('domain', domain);
   if (model) params.set('model', model);
   if (limit != null) params.set('limit', String(limit));
   const query = params.toString();
+  const token = accessToken || (typeof window !== 'undefined' ? window.localStorage.getItem('smartxsense_access_token') : null);
+  const headers = {};
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
   const response = await fetch(
     `${API_BASE_URL}/api/v1/forecasting/history${query ? `?${query}` : ''}`,
+    { headers }
   );
   return parseJsonResponse(response);
 }
 
-export async function runFutureForecast({ domain, model, datasetId, target, location, geoFilters, horizon, featuresDir }) {
+export async function runFutureForecast({ domain, model, datasetId, target, location, geoFilters, horizon, featuresDir, accessToken }) {
   const isDemo = !datasetId || datasetId.startsWith('demo_');
   const targetFeaturesDir = featuresDir || (isDemo ? (DOMAIN_FEATURE_ARTIFACTS[domain] || DOMAIN_FEATURE_ARTIFACTS.retail) : undefined);
   const response = await fetch(`${API_BASE_URL}/api/v1/forecasting/future`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: getAuthHeaders(accessToken),
     body: JSON.stringify({
       domain,
       model,
@@ -285,7 +401,7 @@ export async function runFutureForecast({ domain, model, datasetId, target, loca
   return parseJsonResponse(response);
 }
 
-export async function compareModels({ domain, datasetId, target, location, geoFilters, featuresDir, selectionMetric = 'rmse', models }) {
+export async function compareModels({ domain, datasetId, target, location, geoFilters, featuresDir, selectionMetric = 'rmse', models, accessToken }) {
   const isDemo = !datasetId || datasetId.startsWith('demo_');
   const targetFeaturesDir = featuresDir || (isDemo ? (DOMAIN_FEATURE_ARTIFACTS[domain] || DOMAIN_FEATURE_ARTIFACTS.retail) : undefined);
   const body = {
@@ -303,18 +419,18 @@ export async function compareModels({ domain, datasetId, target, location, geoFi
   }
   const response = await fetch(`${API_BASE_URL}/api/v1/forecasting/compare`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: getAuthHeaders(accessToken),
     body: JSON.stringify(body),
   });
   return parseJsonResponse(response);
 }
 
-export async function explainForecast({ domain, model, datasetId, target, location, geoFilters, featuresDir, explanationType = 'global', method = 'shap' }) {
+export async function explainForecast({ domain, model, datasetId, target, location, geoFilters, featuresDir, explanationType = 'global', method = 'shap', accessToken }) {
   const isDemo = !datasetId || datasetId.startsWith('demo_');
   const targetFeaturesDir = featuresDir || (isDemo ? (DOMAIN_FEATURE_ARTIFACTS[domain] || DOMAIN_FEATURE_ARTIFACTS.retail) : undefined);
   const response = await fetch(`${API_BASE_URL}/api/v1/explainability/explain`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: getAuthHeaders(accessToken),
     body: JSON.stringify({
       domain,
       model,
@@ -331,12 +447,12 @@ export async function explainForecast({ domain, model, datasetId, target, locati
   return parseJsonResponse(response);
 }
 
-export async function fetchLlmExplanation({ domain, model, datasetId, target, location, geoFilters, featuresDir }) {
+export async function fetchLlmExplanation({ domain, model, datasetId, target, location, geoFilters, featuresDir, accessToken }) {
   const isDemo = !datasetId || datasetId.startsWith('demo_');
   const targetFeaturesDir = featuresDir || (isDemo ? (DOMAIN_FEATURE_ARTIFACTS[domain] || DOMAIN_FEATURE_ARTIFACTS.retail) : undefined);
   const response = await fetch(`${API_BASE_URL}/api/v1/explainability/llm-explanation`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: getAuthHeaders(accessToken),
     body: JSON.stringify({
       domain,
       model,

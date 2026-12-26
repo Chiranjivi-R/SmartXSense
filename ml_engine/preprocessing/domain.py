@@ -30,15 +30,43 @@ def preprocess_electricity(
     target: str | None = None,
     time_column: str | None = None,
 ) -> tuple[pd.DataFrame, list[str], int]:
-    """Normalize hourly demand profiles to timestamp and demand_mw."""
+    """Normalize electricity demand profiles to canonical timestamp and demand_mw cleanly across frequencies."""
     result = normalise_domain_schema(frame, "electricity", target=target, time_column=time_column)
     require_columns(result, {"timestamp", "demand_mw"})
+
+    # Drop irrelevant index and zero-variance constant predictor columns before modeling
+    drop_cols: list[str] = []
+    for col in list(result.columns):
+        if col in ("timestamp", "demand_mw"):
+            continue
+        col_low = str(col).strip().lower()
+        if col_low.startswith("unnamed") or col_low in {"index", "row_id", "level_0", "id"}:
+            drop_cols.append(col)
+        elif result[col].dropna().nunique() <= 1 and len(result) > 1:
+            drop_cols.append(col)
+    if drop_cols:
+        result = result.drop(columns=drop_cols)
+
     cleaned, removed = clean_timestamp_and_target(result, "demand_mw")
-    # An exact source-row duplicate is already removed above. Timestamp-only
-    # duplicates are resolved deterministically without inventing demand data.
+
+    # Exact source-row duplicates are removed above. Timestamp-only duplicates are resolved
+    # deterministically keeping first valid observation without inventing synthetic demand values.
     before = len(cleaned)
     cleaned = cleaned.drop_duplicates(subset=["timestamp"], keep="first").reset_index(drop=True)
     removed += before - len(cleaned)
+
+    # Bounded imputation on exogenous numeric predictors (never zero-fill target demand)
+    for col in cleaned.columns:
+        if col in ("timestamp", "demand_mw"):
+            continue
+        if pd.api.types.is_numeric_dtype(cleaned[col]) and cleaned[col].isna().any():
+            filled = cleaned[col].interpolate(method="linear", limit=3, limit_direction="both")
+            if filled.isna().any():
+                med = filled.median()
+                if pd.notna(med):
+                    filled = filled.fillna(med)
+            cleaned[col] = filled
+
     cleaned, features = add_calendar_features(cleaned, region=region)
     return cleaned, features, removed
 

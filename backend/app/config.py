@@ -20,7 +20,12 @@ class Config:
     DEBUG = False
     TESTING = False
     SECRET_KEY = os.getenv("SECRET_KEY")
-    SQLALCHEMY_DATABASE_URI = os.getenv("DATABASE_URL", "sqlite:///smartxsense.db")
+    _DEFAULT_DB = Path(__file__).resolve().parent.parent / "instance" / "smartxsense.db"
+    _raw_db = os.getenv("DATABASE_URL", "")
+    if not _raw_db or _raw_db == "sqlite:///smartxsense.db":
+        SQLALCHEMY_DATABASE_URI = f"sqlite:///{_DEFAULT_DB.as_posix()}"
+    else:
+        SQLALCHEMY_DATABASE_URI = _raw_db
     SQLALCHEMY_TRACK_MODIFICATIONS = False
     JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY")
     JWT_ACCESS_TOKEN_EXPIRES = timedelta(seconds=int(os.getenv("JWT_ACCESS_TOKEN_EXPIRES", "3600")))

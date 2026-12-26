@@ -1,15 +1,22 @@
-import React, { useEffect, useState } from 'react';
-import { fetchDashboardSummary } from '../../services/mlApi';
+// SmartXSense: Overview Dashboard
+// Refactored with minimalist SaaS styling, Lucide icons, and unified design tokens.
 
-const COLORS = {
-  primary: '#00D4FF',
-  secondary: '#7B61FF',
-  accent: '#FF6B6B',
-  success: '#00E5A0',
-  warning: '#FFB800',
-  bg: { dark: '#060B1A', card: '#0D1530', border: '#1E2D5A' },
-  text: { primary: '#E8F0FF', secondary: '#8899CC', muted: '#4A5B8A' },
-};
+import React, { useEffect, useState } from 'react';
+import {
+  TrendingUp,
+  Layers,
+  Cpu,
+  Activity,
+  Percent,
+  Calendar,
+  RefreshCw,
+  ArrowRight,
+  Clock,
+  CheckCircle2,
+  AlertCircle,
+} from 'lucide-react';
+import { fetchDashboardSummary } from '../../services/mlApi';
+import { THEME, STYLES } from '../../styles/theme';
 
 const formatMape = (val) => {
   if (val === undefined || val === null || Number.isNaN(Number(val))) return '—';
@@ -66,87 +73,130 @@ export default function OverviewDashboard({ onNavigate } = {}) {
   const domainDist = data?.domain_distribution || {};
 
   return (
-    <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, marginBottom: 24, flexWrap: 'wrap' }}>
+    <div style={{ fontFamily: THEME.font.sans }}>
+      {/* Page Header */}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, marginBottom: 24, flexWrap: 'wrap' }}>
         <div>
-          <h2 style={{ margin: 0, fontSize: 24, fontWeight: 900, color: COLORS.text.primary }}>Overview Dashboard</h2>
-          <p style={{ margin: '6px 0 0', fontSize: 13, color: COLORS.text.secondary }}>
-            Live summary from forecast history and application capabilities.
+          <h1 style={{ margin: 0, fontSize: 22, fontWeight: 700, color: THEME.text.primary, letterSpacing: '-0.02em' }}>
+            System Overview
+          </h1>
+          <p style={{ margin: '4px 0 0', fontSize: 13, color: THEME.text.secondary }}>
+            Real-time telemetry and aggregated execution summaries across forecasting domains.
           </p>
         </div>
         <button
           type="button"
           onClick={load}
           disabled={loading}
-          style={{
-            background: COLORS.bg.dark,
-            border: `1px solid ${COLORS.bg.border}`,
-            color: COLORS.primary,
-            borderRadius: 10,
-            padding: '8px 14px',
-            fontWeight: 700,
-            cursor: loading ? 'not-allowed' : 'pointer',
-          }}
+          style={STYLES.btnSecondary}
         >
-          {loading ? 'Refreshing…' : 'Refresh'}
+          <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
+          <span>{loading ? 'Refreshing...' : 'Refresh'}</span>
         </button>
       </div>
 
       {error && (
-        <div style={{ background: `${COLORS.accent}18`, border: `1px solid ${COLORS.accent}44`, borderRadius: 12, padding: 14, color: COLORS.accent, marginBottom: 16 }}>
-          {error}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, background: THEME.semantic.dangerBg, border: `1px solid ${THEME.semantic.dangerBorder}`, borderRadius: THEME.radius.md, padding: 14, color: THEME.semantic.danger, marginBottom: 20 }}>
+          <AlertCircle size={18} style={{ flexShrink: 0 }} />
+          <span style={{ fontSize: 13 }}>{error}</span>
         </div>
       )}
 
       {loading && !data && (
-        <div style={{ color: COLORS.text.secondary, padding: '24px 0' }}>Loading dashboard summary…</div>
+        <div style={{ color: THEME.text.secondary, padding: '32px 0', fontSize: 13 }}>Loading dashboard telemetry...</div>
       )}
 
       {data && (
         <>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 14, marginBottom: 20 }}>
+          {/* Key Metrics Grid */}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: 14, marginBottom: 20 }}>
             {[
-              { label: 'Total Forecast Runs', value: data.total_forecast_runs ?? 0, color: COLORS.primary },
-              { label: 'Latest Domain', value: data.latest_domain || '—', color: COLORS.secondary },
-              { label: 'Latest Model', value: (data.latest_model || '—').replace(/_/g, ' '), color: COLORS.success },
-              { label: 'Latest RMSE', value: formatNumber(metrics.rmse), color: COLORS.warning },
-              { label: 'Latest MAPE', value: formatMape(metrics.mape), color: COLORS.accent },
-              { label: 'Future Forecasts', value: data.future_forecast_runs ?? 0, color: COLORS.primary },
-            ].map((card) => (
-              <div key={card.label} style={{ background: COLORS.bg.card, border: `1px solid ${COLORS.bg.border}`, borderRadius: 14, padding: 16 }}>
-                <div style={{ fontSize: 11, color: COLORS.text.muted, textTransform: 'uppercase', letterSpacing: '0.04em' }}>{card.label}</div>
-                <div style={{ marginTop: 8, fontSize: 22, fontWeight: 800, color: card.color, textTransform: 'capitalize' }}>{card.value}</div>
-              </div>
-            ))}
+              { label: 'Total Runs', value: data.total_forecast_runs ?? 0, icon: TrendingUp },
+              { label: 'Active Domain', value: data.latest_domain || '—', icon: Layers },
+              { label: 'Primary Model', value: (data.latest_model || '—').replace(/_/g, ' '), icon: Cpu },
+              { label: 'Latest RMSE', value: formatNumber(metrics.rmse), icon: Activity },
+              { label: 'Latest MAPE', value: formatMape(metrics.mape), icon: Percent },
+              { label: 'Future Horizons', value: data.future_forecast_runs ?? 0, icon: Calendar },
+            ].map((card) => {
+              const Icon = card.icon;
+              return (
+                <div
+                  key={card.label}
+                  style={{
+                    background: THEME.bg.surface,
+                    border: `1px solid ${THEME.bg.border}`,
+                    borderRadius: THEME.radius.lg,
+                    padding: '16px',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    justifyContent: 'space-between',
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span style={{ fontSize: 11, color: THEME.text.muted, textTransform: 'uppercase', fontWeight: 600, letterSpacing: '0.04em' }}>
+                      {card.label}
+                    </span>
+                    <Icon size={14} style={{ color: THEME.text.muted }} />
+                  </div>
+                  <div style={{ marginTop: 10, fontSize: 20, fontWeight: 700, color: THEME.text.primary, fontFamily: THEME.font.mono, textTransform: 'capitalize' }}>
+                    {card.value}
+                  </div>
+                </div>
+              );
+            })}
           </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: '1.4fr 1fr', gap: 16, marginBottom: 20 }}>
-            <div style={{ background: COLORS.bg.card, border: `1px solid ${COLORS.bg.border}`, borderRadius: 14, padding: 18 }}>
-              <div style={{ fontWeight: 700, marginBottom: 12, color: COLORS.text.primary }}>Recent Forecast Runs</div>
+          {/* Main 2-Column Content */}
+          <div style={{ display: 'grid', gridTemplateColumns: '1.5fr 1fr', gap: 16, marginBottom: 20 }}>
+            {/* Recent Forecast Runs Table Card */}
+            <div style={{ background: THEME.bg.surface, border: `1px solid ${THEME.bg.border}`, borderRadius: THEME.radius.lg, padding: 20 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
+                <div style={{ fontWeight: 600, fontSize: 14, color: THEME.text.primary }}>Recent Forecast Executions</div>
+                <span style={{ fontSize: 11, color: THEME.text.muted }}>{(data.recent_runs || []).length} past runs</span>
+              </div>
               {(data.recent_runs || []).length === 0 ? (
-                <div style={{ color: COLORS.text.muted, fontSize: 13 }}>No forecast runs yet. Run a forecast to populate history.</div>
+                <div style={{ color: THEME.text.muted, fontSize: 13, padding: '16px 0' }}>
+                  No forecast runs recorded yet. Execute a forecast in the workspace to populate telemetry.
+                </div>
               ) : (
                 <div style={{ overflowX: 'auto' }}>
-                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
+                  <table style={STYLES.table}>
                     <thead>
-                      <tr style={{ color: COLORS.text.secondary, textAlign: 'left' }}>
-                        <th style={{ padding: '8px 6px', borderBottom: `1px solid ${COLORS.bg.border}` }}>Time</th>
-                        <th style={{ padding: '8px 6px', borderBottom: `1px solid ${COLORS.bg.border}` }}>Domain</th>
-                        <th style={{ padding: '8px 6px', borderBottom: `1px solid ${COLORS.bg.border}` }}>Model</th>
-                        <th style={{ padding: '8px 6px', borderBottom: `1px solid ${COLORS.bg.border}` }}>Type</th>
-                        <th style={{ padding: '8px 6px', borderBottom: `1px solid ${COLORS.bg.border}` }}>RMSE</th>
+                      <tr>
+                        <th style={STYLES.th}>Time</th>
+                        <th style={STYLES.th}>Domain</th>
+                        <th style={STYLES.th}>Model</th>
+                        <th style={STYLES.th}>Type</th>
+                        <th style={STYLES.th}>RMSE</th>
                       </tr>
                     </thead>
                     <tbody>
                       {data.recent_runs.map((run) => (
-                        <tr key={run.run_id}>
-                          <td style={{ padding: '8px 6px', borderBottom: `1px solid ${COLORS.bg.border}` }}>{formatTime(run.timestamp)}</td>
-                          <td style={{ padding: '8px 6px', borderBottom: `1px solid ${COLORS.bg.border}`, textTransform: 'capitalize' }}>{run.domain}</td>
-                          <td style={{ padding: '8px 6px', borderBottom: `1px solid ${COLORS.bg.border}`, textTransform: 'capitalize' }}>{String(run.model || '').replace(/_/g, ' ')}</td>
-                          <td style={{ padding: '8px 6px', borderBottom: `1px solid ${COLORS.bg.border}` }}>
+                        <tr key={run.run_id} style={{ borderBottom: `1px solid ${THEME.bg.borderSubtle}` }}>
+                          <td style={{ ...STYLES.td, whiteSpace: 'nowrap', fontSize: 12, color: THEME.text.secondary }}>
+                            {formatTime(run.timestamp)}
+                          </td>
+                          <td style={STYLES.td}>
+                            <span style={{
+                              padding: '2px 6px',
+                              borderRadius: 4,
+                              fontSize: 11,
+                              fontWeight: 600,
+                              background: run.domain === 'electricity' ? 'rgba(56, 189, 248, 0.1)' : 'rgba(2, 132, 199, 0.1)',
+                              color: run.domain === 'electricity' ? THEME.semantic.info : THEME.accent.primaryLight,
+                              border: `1px solid ${THEME.bg.border}`,
+                              textTransform: 'capitalize',
+                            }}>
+                              {run.domain}
+                            </span>
+                          </td>
+                          <td style={{ ...STYLES.td, fontWeight: 500, textTransform: 'capitalize' }}>
+                            {String(run.model || '').replace(/_/g, ' ')}
+                          </td>
+                          <td style={{ ...STYLES.td, fontSize: 12, color: THEME.text.secondary }}>
                             {run.forecast_type === 'future' ? 'Future' : 'Test'}
                           </td>
-                          <td style={{ padding: '8px 6px', borderBottom: `1px solid ${COLORS.bg.border}` }}>
+                          <td style={{ ...STYLES.td, fontFamily: THEME.font.mono, fontSize: 12 }}>
                             {run.metrics?.rmse != null ? formatNumber(run.metrics.rmse) : (run.horizon != null ? `h=${run.horizon}` : '—')}
                           </td>
                         </tr>
@@ -157,27 +207,42 @@ export default function OverviewDashboard({ onNavigate } = {}) {
               )}
             </div>
 
-            <div style={{ background: COLORS.bg.card, border: `1px solid ${COLORS.bg.border}`, borderRadius: 14, padding: 18 }}>
-              <div style={{ fontWeight: 700, marginBottom: 12, color: COLORS.text.primary }}>Domain Distribution</div>
+            {/* Domain & Latest Status Card */}
+            <div style={{ background: THEME.bg.surface, border: `1px solid ${THEME.bg.border}`, borderRadius: THEME.radius.lg, padding: 20 }}>
+              <div style={{ fontWeight: 600, fontSize: 14, marginBottom: 14, color: THEME.text.primary }}>
+                Domain Distribution
+              </div>
               {Object.keys(domainDist).length === 0 ? (
-                <div style={{ color: COLORS.text.muted, fontSize: 13 }}>No domain activity yet.</div>
+                <div style={{ color: THEME.text.muted, fontSize: 13 }}>No domain activity recorded.</div>
               ) : (
-                Object.entries(domainDist).map(([domain, count]) => (
-                  <div key={domain} style={{ display: 'flex', justifyContent: 'space-between', padding: '8px 0', borderBottom: `1px solid ${COLORS.bg.border}`, fontSize: 13 }}>
-                    <span style={{ textTransform: 'capitalize', color: COLORS.text.secondary }}>{domain}</span>
-                    <span style={{ fontWeight: 700, color: COLORS.primary }}>{count}</span>
-                  </div>
-                ))
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  {Object.entries(domainDist).map(([domain, count]) => (
+                    <div key={domain} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '8px 10px', background: THEME.bg.surfaceSubtle, borderRadius: THEME.radius.md, border: `1px solid ${THEME.bg.borderSubtle}`, fontSize: 13 }}>
+                      <span style={{ textTransform: 'capitalize', color: THEME.text.secondary, fontWeight: 500 }}>{domain}</span>
+                      <span style={{ fontWeight: 700, color: THEME.text.primary, fontFamily: THEME.font.mono }}>{count} runs</span>
+                    </div>
+                  ))}
+                </div>
               )}
 
               {latest && (
-                <div style={{ marginTop: 18 }}>
-                  <div style={{ fontWeight: 700, marginBottom: 8, color: COLORS.text.primary }}>Latest Run</div>
-                  <div style={{ fontSize: 12, color: COLORS.text.secondary, lineHeight: 1.6 }}>
-                    <div>Type: <strong style={{ color: COLORS.text.primary }}>{latest.forecast_type}</strong></div>
-                    <div>Artifact: <strong style={{ color: COLORS.text.primary }}>{latest.artifact_source || '—'}</strong></div>
-                    <div>Features: <strong style={{ color: COLORS.text.primary }}>{latest.features_id || '—'}</strong></div>
-                    <div>Points: <strong style={{ color: COLORS.text.primary }}>{latest.prediction_count ?? '—'}</strong></div>
+                <div style={{ marginTop: 20, paddingTop: 16, borderTop: `1px solid ${THEME.bg.borderSubtle}` }}>
+                  <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 10, color: THEME.text.primary }}>
+                    Latest Execution Metadata
+                  </div>
+                  <div style={{ fontSize: 12, color: THEME.text.secondary, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                      <span style={{ color: THEME.text.muted }}>Forecast Type:</span>
+                      <strong style={{ color: THEME.text.primary, textTransform: 'capitalize' }}>{latest.forecast_type}</strong>
+                    </div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                      <span style={{ color: THEME.text.muted }}>Artifact Source:</span>
+                      <strong style={{ color: THEME.text.primary }}>{latest.artifact_source || '—'}</strong>
+                    </div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                      <span style={{ color: THEME.text.muted }}>Predictions:</span>
+                      <strong style={{ color: THEME.text.primary, fontFamily: THEME.font.mono }}>{latest.prediction_count ?? '—'} points</strong>
+                    </div>
                   </div>
                 </div>
               )}
@@ -185,20 +250,17 @@ export default function OverviewDashboard({ onNavigate } = {}) {
               {typeof onNavigate === 'function' && (
                 <button
                   type="button"
-                  onClick={() => onNavigate('forecast')}
+                  onClick={() => onNavigate('forecasting')}
                   style={{
-                    marginTop: 16,
+                    marginTop: 20,
                     width: '100%',
-                    border: 'none',
-                    borderRadius: 10,
-                    padding: '10px 14px',
-                    fontWeight: 700,
-                    cursor: 'pointer',
-                    color: '#fff',
-                    background: `linear-gradient(135deg, ${COLORS.primary}, ${COLORS.secondary})`,
+                    ...STYLES.btnPrimary,
+                    justifyContent: 'center',
+                    padding: '10px 16px',
                   }}
                 >
-                  Open Forecasts →
+                  <span>Open Forecasting</span>
+                  <ArrowRight size={15} />
                 </button>
               )}
             </div>

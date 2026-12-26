@@ -46,12 +46,23 @@ PERSONAL_DATE_KEYWORDS = {
 }
 
 # Unit and concept patterns for electricity demand
-ELECTRICITY_TARGET_KEYWORDS = {
-    "load", "demand", "demand_mw", "power", "consumption", "energy", "usage",
-    "grid_load", "grid_load_mw", "hourly_demand_met_mw", "hourly_demand_met",
-    "load_mw", "demand_met", "mw", "kwh", "mwh", "kw", "gw", "gwh", "megawatts",
-    "kilowatts", "energy_consumption", "generation", "net_load", "active_power",
-    "total_load", "actual_load", "system_load",
+ELECTRICITY_PRIMARY_DEMAND_KEYWORDS = {
+    "load", "demand", "demand_mw", "demand_kwh", "demand_mwh", "grid_load",
+    "grid_load_mw", "hourly_demand_met_mw", "hourly_demand_met", "hourly_demand_met_in_mw",
+    "load_mw", "demand_met", "demand_met_mw", "consumption", "energy_consumption",
+    "power_consumption", "electricity_consumption", "electricity_demand",
+    "energy_usage", "net_load", "active_power", "total_load", "actual_load",
+    "system_load", "aep_mw",
+}
+
+ELECTRICITY_SUPPLY_TOKENS = {
+    "wind", "solar", "hydro", "thermal", "nuclear", "coal", "gas", "pv",
+    "biomass", "geothermal", "renewable", "generation", "supply",
+}
+
+ELECTRICITY_TARGET_KEYWORDS = ELECTRICITY_PRIMARY_DEMAND_KEYWORDS | {
+    "power", "energy", "usage", "mw", "kwh", "mwh", "kw", "gw", "gwh",
+    "megawatts", "kilowatts", "generation",
 }
 
 ELECTRICITY_TARGET_REGEX = re.compile(
@@ -128,6 +139,145 @@ def _clean_name(name: Any) -> str:
     s = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s)
     s = re.sub(r"[^a-zA-Z0-9]+", "_", s).lower().strip("_")
     return re.sub(r"_+", "_", s)
+
+
+_STRING_NUMERIC_UNIT_RE = re.compile(
+    r"^\s*([+\-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*(?:mw|mwh|kw|kwh|gw|gwh|inr|usd|eur)?\s*$",
+    re.IGNORECASE,
+)
+
+
+def to_numeric_clean(series: pd.Series) -> pd.Series:
+    """Convert numeric series or string-encoded numbers (e.g. '13,478.0', '120 MW', '$45.2') safely."""
+    if pd.api.types.is_numeric_dtype(series):
+        return series
+    s = series.astype("string").str.strip()
+    s = s.str.replace(",", "", regex=False)
+    s = s.str.replace(r"^(?:INR|USD|EUR|Rs\.?|\$|₹|€)\s*", "", regex=True)
+    s = s.str.replace(r"\s*(?:mw|mwh|kw|kwh|gw|gwh|inr|usd|eur)\s*$", "", regex=True, case=False)
+    return pd.to_numeric(s, errors="coerce")
+
+
+def _format_parse_smoothness(parsed: pd.Series) -> tuple[int, int]:
+    """Return (valid_count, large_jump_penalties) to disambiguate DD/MM vs MM/DD chronological formats."""
+    valid = parsed.dropna()
+    n_valid = int(len(valid))
+    if n_valid < 3:
+        return n_valid, 0
+    # Check sequential non-zero diffs: genuine daily/hourly sequence avoids repeated ~30-day flips
+    diffs_days = valid.iloc[:250].diff().dropna().dt.total_seconds().abs() / 86400.0
+    neg_jumps = int((valid.iloc[:250].diff().dropna().dt.total_seconds() < 0).sum())
+    large_jumps = int((diffs_days > 10.0).sum())
+    return n_valid, -(neg_jumps * 10 + large_jumps)
+
+
+def fast_to_datetime(series: pd.Series, *, errors: str = "coerce") -> pd.Series:
+    """Optimized datetime conversion avoiding element-by-element dateutil fallback.
+
+    Sniffs standard datetime formats across a stratified sample from the entire series,
+    disambiguates DD/MM vs MM/DD across all non-null observations, and applies vectorized parsing.
+    """
+    if series.empty or pd.api.types.is_datetime64_any_dtype(series):
+        return series
+
+    if pd.api.types.is_numeric_dtype(series):
+        return pd.to_datetime(series, errors=errors)
+
+    non_null = series.dropna()
+    if non_null.empty:
+        return pd.to_datetime(series, errors=errors)
+
+    n_valid_total = len(non_null)
+    if n_valid_total <= 200:
+        sample = non_null.astype(str).str.strip().tolist()
+    else:
+        idx_head = list(range(0, min(60, n_valid_total)))
+        stride = max(1, n_valid_total // 120)
+        idx_mid = list(range(0, n_valid_total, stride))[:120]
+        idx_tail = list(range(max(0, n_valid_total - 20), n_valid_total))
+        chosen_idx = sorted(set(idx_head + idx_mid + idx_tail))
+        sample = non_null.iloc[chosen_idx].astype(str).str.strip().tolist()
+
+    if not sample:
+        return pd.to_datetime(series, errors=errors)
+
+    candidate_formats = [
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%d",
+        "%Y-%d-%b %I%p",
+        "%Y-%d-%b %I:%M%p",
+        "%d-%b-%Y %H:%M:%S",
+        "%d-%b-%Y %H:%M",
+        "%d-%b-%Y",
+        "%d-%m-%Y %H:%M:%S",
+        "%d-%m-%Y %H:%M",
+        "%d-%m-%Y",
+        "%m/%d/%Y %H:%M:%S",
+        "%m/%d/%Y %H:%M",
+        "%m/%d/%Y",
+        "%d/%m/%Y %H:%M:%S",
+        "%d/%m/%Y %H:%M",
+        "%d/%m/%Y",
+        "%Y/%m/%d %H:%M:%S",
+        "%Y/%m/%d %H:%M",
+        "%Y/%m/%d",
+        "ISO8601",
+    ]
+
+    slash_counterparts = {
+        "%m/%d/%Y %H:%M:%S": "%d/%m/%Y %H:%M:%S",
+        "%m/%d/%Y %H:%M": "%d/%m/%Y %H:%M",
+        "%m/%d/%Y": "%d/%m/%Y",
+    }
+
+    cleaned_series = series.astype("string").str.strip() if series.dtype == object or str(series.dtype) == "string" else series
+    matched_fmt = None
+    for fmt in candidate_formats:
+        try:
+            if fmt == "ISO8601":
+                parsed_sample = pd.to_datetime(sample, format="ISO8601")
+            else:
+                parsed_sample = pd.to_datetime(sample, format=fmt)
+            if parsed_sample.notna().all():
+                # Disambiguate MM/DD vs DD/MM using full series validity + chronological smoothness
+                if fmt in slash_counterparts:
+                    alt_fmt = slash_counterparts[fmt]
+                    full_a = pd.to_datetime(cleaned_series, format=fmt, errors="coerce")
+                    full_b = pd.to_datetime(cleaned_series, format=alt_fmt, errors="coerce")
+                    cnt_a, smooth_a = _format_parse_smoothness(full_a)
+                    cnt_b, smooth_b = _format_parse_smoothness(full_b)
+                    if cnt_b > cnt_a or (cnt_b == cnt_a and smooth_b > smooth_a):
+                        matched_fmt = alt_fmt
+                    else:
+                        matched_fmt = fmt
+                    break
+
+                # Verify full series parse ratio in case trailing/unseen rows differ from sample
+                full_test = (
+                    pd.to_datetime(cleaned_series, format="ISO8601", errors="coerce")
+                    if fmt == "ISO8601"
+                    else pd.to_datetime(cleaned_series, format=fmt, errors="coerce")
+                )
+                valid_ratio = float(full_test.loc[non_null.index].notna().mean()) if n_valid_total > 0 else 1.0
+                if valid_ratio >= 0.70:
+                    matched_fmt = fmt
+                    break
+        except Exception:
+            continue
+
+    if matched_fmt:
+        try:
+            if matched_fmt == "ISO8601":
+                return pd.to_datetime(cleaned_series, format="ISO8601", errors=errors)
+            return pd.to_datetime(cleaned_series, format=matched_fmt, errors=errors)
+        except Exception:
+            pass
+
+    try:
+        return pd.to_datetime(cleaned_series, format="mixed", errors=errors)
+    except Exception:
+        return pd.to_datetime(cleaned_series, errors=errors)
 
 
 def detect_target_unit(
@@ -257,6 +407,7 @@ class ResolvedSchema:
     unit_label: str = ""
     allow_aggregate: bool = True
     aggregation_disabled_reason: str = ""
+    synthetic_time_parts: list[str] = field(default_factory=list)
 
     @property
     def frequency(self) -> str:
@@ -318,22 +469,30 @@ class ResolvedSchema:
         If preserve_original=True, adds canonical alias columns without removing original columns.
         Handles both row-based and wide-format multi-series geographic datasets transparently.
         """
+        from .schema import prepare_composite_timestamps
+
+        work_df, _ = prepare_composite_timestamps(
+            df,
+            domain=self.domain,
+            time_column=self.time_column if (self.time_column and self.time_column in df.columns and not self.synthetic_time_parts) else None,
+        )
+
         # Wide-format geographic dataset adaptation
         if getattr(self, "is_multiseries", False):
             res = pd.DataFrame()
             # 1. Timestamp column
-            if self.time_column and self.time_column in df.columns:
-                res["timestamp"] = pd.to_datetime(df[self.time_column], errors="coerce")
+            if self.time_column and self.time_column in work_df.columns:
+                res["timestamp"] = fast_to_datetime(work_df[self.time_column], errors="coerce")
             else:
-                res["timestamp"] = pd.date_range("2024-01-01", periods=len(df), freq="D")
+                res["timestamp"] = pd.date_range("2024-01-01", periods=len(work_df), freq="D")
 
             # 2. Target variable adaptation
             canonical = self.canonical_target or ("demand_mw" if self.domain == "electricity" else "sales")
             target_col = getattr(self, "target_column", None)
 
-            if target_col and target_col in df.columns:
+            if target_col and target_col in work_df.columns:
                 # Single location series selected
-                s = pd.to_numeric(df[target_col], errors="coerce")
+                s = to_numeric_clean(work_df[target_col])
                 # Bounded interpolation (limit=3, no silent 0 fill or indefinite forward fill)
                 res[canonical] = s.interpolate(method="linear", limit=3).bfill(limit=2)
             else:
@@ -343,26 +502,35 @@ class ResolvedSchema:
                     raise ValueError(f"Geographic aggregation is unavailable for this dataset: {reason}")
 
                 # Valid aggregate across detected compatible component series
-                valid_series = [c for c in getattr(self, "detected_geographic_series", []) if c in df.columns]
+                valid_series = [c for c in getattr(self, "detected_geographic_series", []) if c in work_df.columns]
                 if valid_series:
-                    comp_df = df[valid_series].apply(pd.to_numeric, errors="coerce")
+                    comp_df = work_df[valid_series].apply(to_numeric_clean)
                     # Transparent bounded interpolation per series (limit=3)
                     comp_interp = comp_df.interpolate(method="linear", limit=3).bfill(limit=2)
                     res[canonical] = comp_interp.sum(axis=1)
-                elif target_col and target_col in df.columns:
-                    res[canonical] = pd.to_numeric(df[target_col], errors="coerce").interpolate(method="linear", limit=3).bfill(limit=2)
+                elif target_col and target_col in work_df.columns:
+                    res[canonical] = to_numeric_clean(work_df[target_col]).interpolate(method="linear", limit=3).bfill(limit=2)
                 else:
-                    res[canonical] = 0.0
+                    raise ValueError("No valid geographic series or target column available for wide-format adaptation.")
 
             if preserve_original:
-                out = df.copy()
+                out = work_df.copy()
                 out["timestamp"] = res["timestamp"]
                 out[canonical] = res[canonical]
                 return out
 
             return res
 
-        result = df.copy()
+        result = work_df.copy()
+
+        # Coerce string-formatted numeric target and selected numeric predictors cleanly
+        if self.target_column and self.target_column in result.columns:
+            result[self.target_column] = to_numeric_clean(result[self.target_column])
+        for num_col in getattr(self, "numeric_columns", []):
+            if num_col in result.columns and not pd.api.types.is_numeric_dtype(result[num_col]):
+                coerced_pred = to_numeric_clean(result[num_col])
+                if float(coerced_pred.notna().mean()) >= 0.50:
+                    result[num_col] = coerced_pred
 
         # Handle column drop of excluded personal attributes if requested
         if drop_excluded and self.excluded_columns:
@@ -460,11 +628,13 @@ def profile_columns(df: pd.DataFrame, domain: str = "retail") -> dict[str, Colum
             is_temp = True
             inferred_type = "datetime"
         else:
-            # Test numeric sample coercibility
+            # Test numeric sample coercibility safely (support thousands commas & unit suffixes like MW/kWh)
             sample_head = non_null.head(100)
             if not sample_head.empty:
-                coerced_num = pd.to_numeric(sample_head.astype(str).str.replace(",", "").str.strip(), errors="coerce")
-                target_kw_match = any(kw in clean for kw in ("sales", "units", "demand", "load", "qty", "volume", "mw", "price", "count"))
+                sample_strs = sample_head.astype("string").str.strip()
+                numeric_like_mask = sample_strs.str.match(_STRING_NUMERIC_UNIT_RE).fillna(False)
+                coerced_num = to_numeric_clean(sample_head.where(numeric_like_mask, other=np.nan))
+                target_kw_match = any(kw in clean for kw in ("sales", "units", "demand", "load", "qty", "volume", "mw", "kwh", "mwh", "price", "count"))
                 num_thresh = 0.40 if target_kw_match else 0.60
                 if float(coerced_num.notna().mean()) >= num_thresh:
                     is_num = True
@@ -472,10 +642,11 @@ def profile_columns(df: pd.DataFrame, domain: str = "retail") -> dict[str, Colum
                     if coerced_num.dropna().shape[0] > 1:
                         variance = float(coerced_num.dropna().var())
                 else:
-                    # Test datetime sample coercibility
-                    if clean not in PERSONAL_DATE_KEYWORDS:
+                    # Test datetime sample coercibility only on strings containing digits
+                    has_digits_ratio = float(sample_strs.str.contains(r"\d", regex=True).fillna(False).mean())
+                    if clean not in PERSONAL_DATE_KEYWORDS and has_digits_ratio >= 0.50:
                         try:
-                            coerced_date = pd.to_datetime(sample_head, errors="coerce", format="mixed")
+                            coerced_date = fast_to_datetime(sample_head, errors="coerce")
                             if float(coerced_date.notna().mean()) > 0.70:
                                 is_temp = True
                                 inferred_type = "datetime_coercible"
@@ -547,7 +718,7 @@ def detect_candidate_timestamps(
             sample_s = df[col_str].dropna().head(200)
             if not sample_s.empty:
                 try:
-                    parsed_s = pd.to_datetime(sample_s, errors="coerce")
+                    parsed_s = fast_to_datetime(sample_s, errors="coerce")
                     valid_parsed = parsed_s.dropna()
                     if len(valid_parsed) > 5 and valid_parsed.is_monotonic_increasing:
                         score += 0.10
@@ -563,8 +734,10 @@ def detect_candidate_timestamps(
         elif is_generic_header and prof.inferred_type == "integer":
             score -= 0.60
 
-        # Penalize integer IDs masquerading as timestamps
-        if prof.inferred_type == "integer" and clean not in {"year", "date", "time", "datetime", "timestamp"}:
+        # Penalize integer IDs and standalone numeric calendar parts (month/day/hour) masquerading as full timestamps
+        if prof.inferred_type in {"integer", "float"} and clean in {"month", "day", "hour", "minute", "second"}:
+            score -= 0.45
+        elif prof.inferred_type == "integer" and clean not in {"year", "date", "time", "datetime", "timestamp"}:
             score -= 0.30
 
         if score >= 0.35:
@@ -603,37 +776,66 @@ def detect_candidate_targets(
         if prof.missing_ratio > 0.50:
             continue
 
-        score = 0.25
-        reason_parts = [f"Numeric column with positive variance (var={prof.numeric_variance:.2f})"]
+        if domain_clean == "retail":
+            score = 0.25
+            reason_parts = [f"Numeric column with positive variance (var={prof.numeric_variance:.2f})"]
 
-        # Check keyword matches
-        exact_kw = any(clean == kw or clean_no_sep == kw.replace("_", "") for kw in target_kws)
-        regex_kw = bool(target_regex.search(clean))
-        sub_kw = any(kw in clean for kw in target_kws if len(kw) >= 3)
+            exact_kw = any(clean == kw or clean_no_sep == kw.replace("_", "") for kw in target_kws)
+            regex_kw = bool(target_regex.search(clean))
+            sub_kw = any(kw in clean for kw in target_kws if len(kw) >= 3)
 
-        if exact_kw:
-            score += 0.65
-            reason_parts.append(f"Exact match for {domain_clean} target keyword '{clean}'")
-        elif regex_kw:
-            score += 0.50
-            reason_parts.append(f"Regex pattern matched {domain_clean} demand/sales unit")
-        elif sub_kw:
-            score += 0.35
-            reason_parts.append(f"Matched substring {domain_clean} target keyword")
+            if exact_kw:
+                score += 0.65
+                reason_parts.append(f"Exact match for retail target keyword '{clean}'")
+            elif regex_kw:
+                score += 0.50
+                reason_parts.append("Regex pattern matched retail demand/sales unit")
+            elif sub_kw:
+                score += 0.35
+                reason_parts.append("Matched substring retail target keyword")
 
-        # Domain-specific bonuses
-        if domain_clean == "electricity":
-            # Primary electricity indicators: mw, kwh, load, demand, power
-            if any(unit in clean for unit in ("_mw", "mw_", "mw", "_kwh", "kwh", "_mwh", "mwh", "grid_load", "demand_met")):
-                score += 0.15
-                reason_parts.append("Matched electricity measurement unit (MW/kWh/MWh)")
-            if clean in {"demand_mw", "load_mw", "grid_load_mw", "hourly_demand_met_mw", "hourly_demand_met"}:
-                score += 0.10
-        elif domain_clean == "retail":
-            # Primary retail indicators: sales, units_sold, quantity
             if clean in {"sales", "units_sold", "quantity", "qty", "sales_units", "quantity_sold"}:
                 score += 0.15
                 reason_parts.append("Matched primary retail target concept")
+        else:
+            # Electricity domain calibration: separate primary demand/load targets from generation predictors
+            score = 0.20
+            reason_parts = [f"Numeric column with positive variance (var={prof.numeric_variance:.2f})"]
+
+            clean_tokens = set(clean.split("_"))
+            exact_primary = any(
+                clean == kw or clean_no_sep == kw.replace("_", "")
+                for kw in ELECTRICITY_PRIMARY_DEMAND_KEYWORDS
+            )
+            exact_kw = any(clean == kw or clean_no_sep == kw.replace("_", "") for kw in target_kws)
+            regex_kw = bool(target_regex.search(clean))
+            sub_kw = any(kw in clean for kw in target_kws if len(kw) >= 3)
+            has_supply_token = bool(clean_tokens & ELECTRICITY_SUPPLY_TOKENS) and not any(
+                d in clean for d in ("demand", "load", "consumption", "usage")
+            )
+
+            if exact_kw:
+                score += 0.50
+                reason_parts.append(f"Exact match for electricity target keyword '{clean}'")
+            elif regex_kw:
+                score += 0.40
+                reason_parts.append("Regex pattern matched electricity demand/energy unit")
+            elif sub_kw:
+                score += 0.25
+                reason_parts.append("Matched substring electricity target keyword")
+
+            if any(unit in clean for unit in ("_mw", "mw_", "mw", "_kwh", "kwh", "_mwh", "mwh", "_gw", "gw_", "grid_load", "demand_met")):
+                score += 0.10
+                reason_parts.append("Matched electricity measurement unit (MW/kWh/MWh)")
+
+            if exact_primary or (
+                any(d in clean for d in ("demand", "load", "consumption")) and not has_supply_token
+            ):
+                score += 0.20
+                reason_parts.append("Matched primary electricity demand/load/consumption concept")
+            elif has_supply_token:
+                score -= 0.10
+                reason_parts.append("Generation/supply energy column (lower target priority than demand/load)")
 
         # Penalize ID-like names
         is_id = any(clean == kw or clean_no_sep == kw.replace("_", "") for kw in ENTITY_ID_KEYWORDS) or (
@@ -647,6 +849,16 @@ def detect_candidate_targets(
         if prof.unique_ratio > 0.90 and prof.inferred_type == "integer" and n_rows > 50 and not exact_kw and not regex_kw:
             score -= 0.40
             reason_parts.append("Penalized for high-cardinality integer pattern")
+
+        # Penalize pure temporal/calendar indicator columns (year, month, quarter, day_of_week, holiday, season_code)
+        if clean in {
+            "year", "month", "day", "hour", "minute", "second", "quarter", "week",
+            "day_of_week", "dayofweek", "weekday", "weekend", "is_weekend",
+            "holiday", "is_holiday", "day_before_holiday", "day_after_holiday",
+            "season", "season_code", "payday", "payday_week",
+        }:
+            score -= 0.30
+            reason_parts.append("Identified as calendar/temporal indicator rather than target")
 
         # Price / Cost / Rate penalty for retail target (price is an exogenous predictor, not sales)
         if domain_clean == "retail" and any(clean == kw or clean_no_sep == kw.replace("_", "") for kw in PRICE_KEYWORDS):
@@ -668,7 +880,7 @@ def detect_frequency_and_temporal_stats(
     if not time_col or time_col not in df.columns or df.empty:
         return "unknown", 0, 0, False
 
-    parsed = pd.to_datetime(df[time_col], errors="coerce")
+    parsed = fast_to_datetime(df[time_col], errors="coerce")
     valid = parsed.dropna()
     total_valid = len(valid)
     if total_valid == 0:
@@ -686,7 +898,11 @@ def detect_frequency_and_temporal_stats(
         if not mode_diff.empty:
             td = mode_diff.iloc[0]
             secs = td.total_seconds()
-            if 3500 <= secs <= 3700:
+            if 800 <= secs <= 1000:
+                detected_freq = "15min"
+            elif 1700 <= secs <= 1900:
+                detected_freq = "30min"
+            elif 3500 <= secs <= 3700:
                 detected_freq = "hourly"
             elif 86000 <= secs <= 87000:
                 detected_freq = "daily"
@@ -759,12 +975,16 @@ def detect_wide_geographic_series(
     candidate_cols: list[str] = []
 
     NON_GEO_KEYWORDS = {
-        "temp", "temperature", "humidity", "wind", "pressure", "rainfall", "rain",
-        "price", "cost", "fee", "mrp", "rate", "holiday", "promo", "discount",
+        "temp", "temperature", "humidity", "wind", "wind_speed", "pressure", "rainfall", "rain",
+        "cloud", "irradiance", "ghi", "dni", "solar", "hydro", "thermal", "nuclear", "coal", "gas",
+        "generation", "biomass", "geothermal", "renewable", "supply", "output", "voltage", "current",
+        "frequency", "price", "cost", "fee", "mrp", "rate", "holiday", "promo", "discount",
         "order_id", "customer_id", "sku", "code", "index", "row_id", "unnamed",
         "cpi", "ewma", "lag", "rolling", "mean", "std", "min", "max", "var", "diff",
-        "sales", "revenue", "demand", "quantity", "qty", "count", "day", "month",
-        "year", "week", "hour", "minute", "dayofweek", "weekday", "weekend", "is_weekend"
+        "sales", "revenue", "demand", "consumption", "usage", "energy", "power", "load",
+        "quantity", "qty", "count", "day", "month", "quarter", "season", "year", "week",
+        "hour", "minute", "second", "dayofweek", "day_of_week", "weekday", "weekend",
+        "is_weekend", "payday", "day_before", "day_after",
     }
 
     for col_str, prof in profiles.items():
@@ -784,7 +1004,7 @@ def detect_wide_geographic_series(
             continue
 
         if prof.inferred_type == "integer" and prof.unique_ratio > 0.95:
-            s_num = pd.to_numeric(df[col_str], errors="coerce").dropna()
+            s_num = to_numeric_clean(df[col_str]).dropna()
             if len(s_num) > 10 and (
                 (s_num.min() == 0 and s_num.max() == len(s_num) - 1)
                 or (s_num.min() == 1 and s_num.max() == len(s_num))
@@ -800,14 +1020,25 @@ def detect_wide_geographic_series(
             excluded_info[col_str] = "Constant column with zero variance"
             continue
 
+        # 2b. Exclude binary flags & low-cardinality calendar integer indicators (e.g. quarter 1..4, is_weekend 0/1)
+        if prof.inferred_type == "integer" and prof.unique_count <= 12:
+            s_int = to_numeric_clean(df[col_str]).dropna()
+            if not s_int.empty and float(s_int.min()) >= -1 and float(s_int.max()) <= 53:
+                excluded_info[col_str] = "Low-cardinality integer indicator / calendar code"
+                continue
+
         # 3. Exclude non-geographic metrics
-        is_non_geo = any(clean == k or clean.startswith(f"{k}_") or clean.endswith(f"_{k}") for k in NON_GEO_KEYWORDS)
+        clean_tokens = set(clean.split("_"))
+        is_non_geo = (
+            any(clean == k or clean.startswith(f"{k}_") or clean.endswith(f"_{k}") for k in NON_GEO_KEYWORDS)
+            or bool(clean_tokens & NON_GEO_KEYWORDS)
+        )
         if is_non_geo:
             excluded_info[col_str] = "Non-geographic physical metric / parameter"
             continue
 
         # 4. Canonical target name in already formatted tabular single datasets
-        if domain == "electricity" and clean in {"demand_mw", "load_mw", "grid_load_mw"}:
+        if domain == "electricity" and clean in ELECTRICITY_PRIMARY_DEMAND_KEYWORDS:
             continue
 
         candidate_cols.append(col_str)
@@ -841,14 +1072,15 @@ def detect_wide_geographic_series(
 
     means = {}
     for col in candidate_cols:
-        s = pd.to_numeric(df[col], errors="coerce").dropna()
+        s = to_numeric_clean(df[col]).dropna()
         means[col] = float(s.mean()) if not s.empty else 0.0
 
     for col in candidate_cols:
         clean = _clean_name(col)
         meta = llm_map.get(col, {})
-        is_geo = meta.get("is_geographic", True)
-        geo_level = meta.get("geographic_level", "state")
+        # Never default unknown columns blindly to geographic; require explicit positive evidence
+        is_geo = bool(meta.get("is_geographic", False))
+        geo_level = meta.get("geographic_level", "none")
 
         # Check total / aggregate keywords
         is_total_kw = clean in TOTAL_KWS or clean.startswith("total_") or clean.endswith("_total")
@@ -865,19 +1097,22 @@ def detect_wide_geographic_series(
         if geo_level and geo_level not in ("none", "aggregate_total"):
             detected_levels.append(geo_level)
 
-    # Scale check for parent-level totals:
-    # If a column's mean is approximately equal to the sum of the means of the other candidate series (+- 15%),
-    # it is a pre-aggregated total!
+    # Scale check for parent-level totals (requires >= 3 series so 2 equal sibling locations are never confused):
+    # If one column's mean is approximately equal to the sum of the means of >= 2 other candidate series (+- 15%),
+    # it is a pre-aggregated parent total!
     sum_child_means = sum(means[c] for c in geo_units)
     verified_children: list[str] = []
-    for c in geo_units:
-        c_mean = means[c]
-        other_means_sum = sum_child_means - c_mean
-        if other_means_sum > 0 and abs(c_mean - other_means_sum) / other_means_sum <= 0.15:
-            parent_totals.append(c)
-            excluded_info[c] = "Parent aggregate total column detected by mathematical scale check (preventing double-counting)"
-        else:
-            verified_children.append(c)
+    if len(geo_units) >= 3:
+        for c in geo_units:
+            c_mean = means[c]
+            other_means_sum = sum_child_means - c_mean
+            if other_means_sum > 0 and abs(c_mean - other_means_sum) / other_means_sum <= 0.15:
+                parent_totals.append(c)
+                excluded_info[c] = "Parent aggregate total column detected by mathematical scale check (preventing double-counting)"
+            else:
+                verified_children.append(c)
+    else:
+        verified_children = list(geo_units)
 
     if len(verified_children) < 2:
         return {
@@ -983,31 +1218,37 @@ def discover_features_and_resolve_schema(
     
     Returns authoritative ResolvedSchema without destructive renaming.
     """
+    from .schema import prepare_composite_timestamps
+
     domain_clean = (domain or "retail").lower().strip()
     original_cols = [str(c) for c in df.columns]
-    n_rows = len(df)
+    work_df, comp_meta = prepare_composite_timestamps(
+        df,
+        domain=domain_clean,
+        time_column=explicit_time_col,
+    )
+    synth_parts: list[str] = list(comp_meta.get("source_columns", [])) if comp_meta.get("synthetic_timestamp") else []
+    n_rows = len(work_df)
     n_cols = len(original_cols)
 
     validation_issues: list[str] = []
-    validation_warnings: list[str] = []
+    validation_warnings: list[str] = list(comp_meta.get("duplicate_column_actions", []))
 
-    # 1. Profile all columns
-    profiles = profile_columns(df, domain=domain_clean)
+    # 1. Profile all columns (on deduplicated & composite-timestamp frame)
+    profiles = profile_columns(work_df, domain=domain_clean)
 
     # 2. Time column discovery & resolution
-    time_candidates = detect_candidate_timestamps(df, profiles)
+    time_candidates = detect_candidate_timestamps(work_df, profiles)
     selected_time: str | None = None
     time_conf = 0.0
 
-    if explicit_time_col and explicit_time_col in original_cols:
+    if explicit_time_col and explicit_time_col in work_df.columns:
         # User explicit selection takes absolute precedence
-        prof = profiles[explicit_time_col]
-        # Validate that explicit selection can actually parse dates
-        sample = df[explicit_time_col].dropna().head(50)
+        sample = work_df[explicit_time_col].dropna().head(50)
         parsed_ok = True
         if not sample.empty:
             try:
-                parsed_sample = pd.to_datetime(sample, errors="coerce")
+                parsed_sample = fast_to_datetime(sample, errors="coerce")
                 if float(parsed_sample.notna().mean()) < 0.50:
                     parsed_ok = False
             except Exception:
@@ -1021,6 +1262,33 @@ def discover_features_and_resolve_schema(
             )
     elif time_candidates:
         selected_time, time_conf, _ = time_candidates[0]
+
+    # LLM-assisted fallback when rule-based timestamp confidence is low (validated strictly against values)
+    if (not selected_time or time_conf < 0.65) and not explicit_time_col and len(work_df.columns) > 0:
+        try:
+            from backend.app.services.llm_service import semantic_match_columns_llm
+            sample_preview = {
+                str(c): [str(v) for v in work_df[c].dropna().head(3).tolist()]
+                for c in work_df.columns[:25]
+            }
+            llm_time = semantic_match_columns_llm(
+                [str(c) for c in work_df.columns],
+                ["timestamp"],
+                sample_data=sample_preview,
+            )
+            suggested_ts = (llm_time.get("timestamp") or {}).get("column")
+            if suggested_ts and suggested_ts in work_df.columns:
+                ts_sample = work_df[suggested_ts].dropna().head(100)
+                if not ts_sample.empty:
+                    parsed_ratio = float(fast_to_datetime(ts_sample, errors="coerce").notna().mean())
+                    if parsed_ratio >= 0.70:
+                        selected_time = suggested_ts
+                        time_conf = max(time_conf, float(llm_time["timestamp"].get("confidence", 0.75)))
+                        validation_warnings.append(
+                            f"Timestamp column '{suggested_ts}' mapped via semantic schema inference (verified {parsed_ratio*100:.0f}% valid dates)."
+                        )
+        except Exception:
+            pass
 
     if not selected_time:
         validation_issues.append(
@@ -1038,7 +1306,7 @@ def discover_features_and_resolve_schema(
     excluded_series_info: dict[str, str] = {}
     aggregation_coverage: dict[str, Any] = {}
 
-    target_candidates = detect_candidate_targets(df, profiles, domain=domain_clean)
+    target_candidates = detect_candidate_targets(work_df, profiles, domain=domain_clean)
     selected_target: str | None = None
     target_conf = 0.0
     is_ambiguous = False
@@ -1047,8 +1315,8 @@ def discover_features_and_resolve_schema(
     canonical_target = CANONICAL_TARGETS.get(domain_clean, "target")
 
     # Inspect for wide-format geographic multi-series
-    wide_geo_meta = detect_wide_geographic_series(df, profiles, selected_time, domain=domain_clean)
-    allow_aggregate = True
+    wide_geo_meta = detect_wide_geographic_series(work_df, profiles, selected_time, domain=domain_clean)
+    allow_aggregate = False
     aggregation_disabled_reason = ""
     unit = "Unspecified in source"
     unit_source = "unspecified"
@@ -1071,7 +1339,30 @@ def discover_features_and_resolve_schema(
 
     aggregate_label = f"All {str(geographic_level or 'state').replace('_', ' ').title()}s (Aggregate)"
 
-    if explicit_target and explicit_target in original_cols:
+    # LLM-assisted target fallback ONLY if heuristics found no candidates on non-multiseries datasets
+    if not target_candidates and not is_multiseries and not explicit_target and selected_time:
+        try:
+            from backend.app.services.llm_service import semantic_match_columns_llm
+            concept = "electricity_demand_target" if domain_clean == "electricity" else "retail_sales_target"
+            sample_preview = {
+                str(c): [str(v) for v in work_df[c].dropna().head(3).tolist()]
+                for c in work_df.columns[:25]
+            }
+            llm_tgt = semantic_match_columns_llm(
+                [str(c) for c in work_df.columns if c != selected_time],
+                [concept],
+                sample_data=sample_preview,
+            )
+            suggested_tgt = (llm_tgt.get(concept) or {}).get("column")
+            if suggested_tgt and suggested_tgt in profiles and suggested_tgt != selected_time:
+                t_prof = profiles[suggested_tgt]
+                if t_prof.is_numeric and not (n_rows > 1 and (t_prof.is_constant or t_prof.numeric_variance <= 1e-8)) and t_prof.missing_ratio <= 0.50:
+                    conf = float(llm_tgt[concept].get("confidence", 0.70))
+                    target_candidates.append((suggested_tgt, min(0.85, conf), f"Validated numeric candidate mapped semantically ({concept})"))
+        except Exception:
+            pass
+
+    if explicit_target and explicit_target in work_df.columns:
         # User explicit selection takes absolute precedence
         prof = profiles[explicit_target]
         if not prof.is_numeric:
@@ -1148,6 +1439,8 @@ def discover_features_and_resolve_schema(
                 target_conf = top_score
                 is_ambiguous = True
                 ambiguous_targets = [c[0] for c in target_candidates if c[1] >= 0.45]
+                if not ambiguous_targets:
+                    ambiguous_targets = [c[0] for c in target_candidates[:3]]
                 validation_warnings.append(
                     f"Multiple plausible target columns detected: {ambiguous_targets}. "
                     f"Please confirm or select which variable to forecast."
@@ -1157,7 +1450,7 @@ def discover_features_and_resolve_schema(
         unit, unit_source, unit_label = detect_target_unit(selected_target, domain=domain_clean)
 
     # 4. Temporal Profile
-    temporal_freq, unique_ts, dup_ts, is_chronological = detect_frequency_and_temporal_stats(df, selected_time)
+    temporal_freq, unique_ts, dup_ts, is_chronological = detect_frequency_and_temporal_stats(work_df, selected_time)
 
     if dup_ts > 0 and n_rows > 0:
         validation_warnings.append(
@@ -1192,6 +1485,11 @@ def discover_features_and_resolve_schema(
             column_roles[col_str] = "timestamp"
             canonical_mapping[col_str] = "timestamp"
             reverse_mapping["timestamp"] = col_str
+            continue
+
+        # 1b. Date/time components merged into synthesized timestamp
+        if col_str in synth_parts:
+            column_roles[col_str] = "timestamp_component"
             continue
 
         # 2. Primary Target Role
@@ -1376,4 +1674,5 @@ def discover_features_and_resolve_schema(
         unit_label=unit_label,
         allow_aggregate=allow_aggregate,
         aggregation_disabled_reason=aggregation_disabled_reason,
+        synthetic_time_parts=synth_parts,
     )

@@ -196,6 +196,12 @@ def build_history_record(
         record["summary_facts"] = {str(key): value for key, value in summary_facts.items() if isinstance(value, (str, int, float, bool)) or value is None}
     if dataset_info:
         record["dataset_info"] = dataset_info
+        if dataset_info.get("unit"):
+            record["unit"] = dataset_info["unit"]
+        if dataset_info.get("unit_source"):
+            record["unit_source"] = dataset_info["unit_source"]
+        if dataset_info.get("unit_label"):
+            record["unit_label"] = dataset_info["unit_label"]
     if model_info:
         record["model_info"] = model_info
     if validation_benchmark:
@@ -318,14 +324,20 @@ def safe_record_from_forecast_result(
 
         # 1. Dataset information
         ds_ctx = result.get("dataset_context") or {}
+        ds_intel_src = result.get("dataset_intelligence") or ds_ctx.get("dataset_intelligence") or {}
+        clean_sum_src = ds_ctx.get("cleaning_summary") or {}
         dataset_info = {
             "dataset_id": ds_ctx.get("dataset_id"),
             "dataset_name": ds_ctx.get("dataset_name") or ds_ctx.get("name") or f"{str(result.get('domain', '')).capitalize()} Dataset",
             "dataset_hash": ds_ctx.get("dataset_hash"),
             "domain": result.get("domain"),
             "target": result.get("target"),
-            "frequency": ds_ctx.get("frequency") or ("Hourly (h)" if result.get("domain") == "electricity" else "Daily (D)"),
+            "frequency": result.get("frequency") or ds_ctx.get("frequency") or ("Hourly (h)" if result.get("domain") == "electricity" else "Daily (D)"),
             "geographic_scope": ds_ctx.get("geography_label") or ds_ctx.get("location") or "All Geographies",
+            "unit": result.get("unit") or ds_ctx.get("unit") or "Unspecified in source",
+            "unit_source": result.get("unit_source") or ds_ctx.get("unit_source") or "unspecified",
+            "unit_label": result.get("unit_label") or ds_ctx.get("unit_label") or "",
+            "predictors": ds_intel_src.get("predictors") or clean_sum_src.get("selected_predictors") or [],
             "observation_count": int(result.get("prediction_count") or len(result.get("predictions") or [])),
             "features_id": features_id,
         }

@@ -1,28 +1,30 @@
 import React, { useEffect, useState } from 'react';
+import { FileText, RefreshCw, Download, CheckCircle2, AlertCircle, FileSpreadsheet, FileCode } from 'lucide-react';
 import {
   downloadReportPdf,
   exportReportData,
   fetchReport,
   fetchReports,
 } from '../../services/mlApi';
+import { THEME, STYLES } from '../../styles/theme';
 
 const COLORS = {
-  primary: '#00D4FF',
-  primaryGlow: 'rgba(0, 212, 255, 0.15)',
-  accent: '#FF6B6B',
-  success: '#00E5A0',
-  warning: '#FFB800',
+  primary: THEME.accent.primaryLight,
+  primaryGlow: THEME.accent.primarySubtle,
+  accent: THEME.semantic.danger,
+  success: THEME.semantic.success,
+  warning: THEME.semantic.warning,
   bg: {
-    dark: '#060B1A',
-    card: '#0D1530',
-    cardHeader: '#111B3D',
-    border: '#1E2D5A',
-    innerBox: '#080E24',
+    dark: THEME.bg.canvas,
+    card: THEME.bg.surface,
+    cardHeader: THEME.bg.surfaceSubtle,
+    border: THEME.bg.border,
+    innerBox: THEME.bg.surfaceSubtle,
   },
   text: {
-    primary: '#E8F0FF',
-    secondary: '#8899CC',
-    muted: '#4A5B8A',
+    primary: THEME.text.primary,
+    secondary: THEME.text.secondary,
+    muted: THEME.text.muted,
   },
 };
 
@@ -404,7 +406,7 @@ export default function ReportsPage() {
                       gap: 6,
                     }}
                   >
-                    {actionLoading === 'pdf' ? 'Generating PDF…' : '↓ Download PDF Report'}
+                    {actionLoading === 'pdf' ? 'Generating PDF…' : 'Download PDF'}
                   </button>
 
                   <button
@@ -655,9 +657,11 @@ export default function ReportsPage() {
                               <td style={{ padding: '8px 12px' }}>{formatMape(vMetrics.mape)}</td>
                               <td style={{ padding: '8px 12px' }}>
                                 {isWinner ? (
-                                  <span style={{ color: COLORS.success, fontWeight: 800, fontSize: 11 }}>★ SELECTED</span>
+                                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: THEME.semantic.success, fontWeight: 600, fontSize: 11, background: THEME.semantic.successBg, border: `1px solid ${THEME.semantic.successBorder}`, padding: '2px 6px', borderRadius: THEME.radius.xs }}>
+                                    <CheckCircle2 size={11} /> Selected
+                                  </span>
                                 ) : (
-                                  <span style={{ color: COLORS.text.muted, fontSize: 11 }}>Candidate</span>
+                                  <span style={{ color: THEME.text.muted, fontSize: 11 }}>Candidate</span>
                                 )}
                               </td>
                             </tr>

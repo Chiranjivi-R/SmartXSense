@@ -10,6 +10,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from .feature_discovery import fast_to_datetime
+
 
 TIME_NAME_KEYWORDS = {
     "date", "datetime", "timestamp", "time", "day", "month", "year",
@@ -509,7 +511,7 @@ def clean_and_impute_missing_values(
 
     # 1. Clean Time Column
     if time_col and time_col in working_df.columns:
-        parsed_dates = pd.to_datetime(working_df[time_col], errors="coerce")
+        parsed_dates = fast_to_datetime(working_df[time_col], errors="coerce")
         invalid_dates_mask = parsed_dates.isna()
         if invalid_dates_mask.any():
             rows_removed += int(invalid_dates_mask.sum())
@@ -567,6 +569,7 @@ def analyze_forecasting_suitability(
     requested_target: str | None = None,
 ) -> dict[str, Any]:
     """Perform thorough forecasting suitability analysis and classify dataset as SUITABLE, SUITABLE_WITH_WARNINGS, or UNSUITABLE."""
+    domain_clean = (domain or "retail").lower().strip()
     n_rows = len(df)
     n_cols = len(df.columns)
     warnings: list[str] = []
@@ -596,7 +599,7 @@ def analyze_forecasting_suitability(
     if not time_col:
         reasons.append("No valid chronological date/time column detected in dataset.")
     else:
-        parsed_dates = pd.to_datetime(df[time_col], errors="coerce")
+        parsed_dates = fast_to_datetime(df[time_col], errors="coerce")
         unique_timestamps = int(parsed_dates.nunique())
         dup_timestamps = int(parsed_dates.duplicated().sum())
         uniqueness_ratio = round(float(unique_timestamps / n_rows), 4) if n_rows > 0 else 0.0
@@ -626,7 +629,7 @@ def analyze_forecasting_suitability(
         if constant_cols:
             reasons.append(f"Target column '{constant_cols[0]}' has zero variance (constant value {df[constant_cols[0]].iloc[0] if not df.empty else 0}).")
         else:
-            reasons.append(f"No valid numeric target column detected for {domain.capitalize()} domain.")
+            reasons.append(f"No valid numeric target column detected for {domain_clean.capitalize()} domain.")
     else:
         target_s = pd.to_numeric(df[target_col], errors="coerce").dropna()
         if target_s.empty:
@@ -676,11 +679,11 @@ def analyze_forecasting_suitability(
     classifications = classify_columns(df, time_column=time_col, target_column=target_col)
 
     if classification == "UNSUITABLE":
-        explanation = f"Dataset may not be fully suitable for {domain.capitalize()} forecasting. Reason: {' '.join(reasons)}"
+        explanation = f"Dataset may not be fully suitable for {domain_clean.capitalize()} forecasting. Reason: {' '.join(reasons)}"
     elif classification == "SUITABLE_WITH_WARNINGS":
         explanation = f"Dataset is valid for forecasting with warnings. Note: {' '.join(warnings)}"
     else:
-        explanation = f"Dataset is fully suitable for {domain.capitalize()} time-series forecasting."
+        explanation = f"Dataset is fully suitable for {domain_clean.capitalize()} time-series forecasting."
 
     return {
         "classification": classification,
@@ -727,7 +730,7 @@ def aggregate_duplicate_timestamps(
 
     raw_rows = len(df)
     prep_df = df.copy()
-    prep_df[time_col] = pd.to_datetime(prep_df[time_col], errors="coerce")
+    prep_df[time_col] = fast_to_datetime(prep_df[time_col], errors="coerce")
     prep_df = prep_df.dropna(subset=[time_col])
 
     dup_count = int(prep_df[time_col].duplicated().sum())
@@ -777,11 +780,17 @@ def profile_dataset(df: pd.DataFrame, domain: str = "retail", requested_target: 
     """Inspect dataset and compute intelligence, schema breakdown, suitability, and data quality metadata."""
     from .feature_discovery import discover_features_and_resolve_schema
 
+    domain_clean = (domain or "retail").lower().strip()
+    working_df = df.copy()
+    if domain_clean == "electricity":
+        from .schema import _combine_electricity_year
+        working_df = _combine_electricity_year(working_df)
+
     n_rows = len(df)
     n_cols = len(df.columns)
     column_names = [str(c) for c in df.columns]
 
-    schema_res = discover_features_and_resolve_schema(df, domain=domain, explicit_target=requested_target)
+    schema_res = discover_features_and_resolve_schema(working_df, domain=domain_clean, explicit_target=requested_target)
 
     time_col = schema_res.time_column
     time_candidates = [c["name"] for c in schema_res.time_candidates]
@@ -790,25 +799,25 @@ def profile_dataset(df: pd.DataFrame, domain: str = "retail", requested_target: 
 
     if schema_res.is_multiseries:
         try:
-            eval_df = schema_res.adapt_frame(df)
+            eval_df = schema_res.adapt_frame(working_df)
             eval_time = "timestamp"
             eval_target = schema_res.canonical_target
         except Exception:
-            eval_df = df
+            eval_df = working_df
             eval_time = time_col
             eval_target = target_col
     else:
-        eval_df = df
+        eval_df = working_df
         eval_time = time_col
         eval_target = target_col
 
     # Missing value cleaning & report
-    cleaned_df, missing_report = clean_and_impute_missing_values(eval_df, time_col=eval_time, target_col=eval_target, domain=domain)
+    cleaned_df, missing_report = clean_and_impute_missing_values(eval_df, time_col=eval_time, target_col=eval_target, domain=domain_clean)
 
-    suitability = analyze_forecasting_suitability(cleaned_df, domain=domain, requested_target=eval_target)
+    suitability = analyze_forecasting_suitability(cleaned_df, domain=domain_clean, requested_target=eval_target)
     suitability["detected_time_column"] = time_col
     suitability["detected_target_column"] = target_col
-    classifications = classify_columns(df, time_column=time_col, target_column=target_col if target_col in df.columns else None)
+    classifications = classify_columns(working_df, time_column=time_col, target_column=target_col if target_col in working_df.columns else None)
 
     exact_dup_count = int(df.duplicated().sum())
     dup_timestamp_count = suitability.get("duplicate_timestamps", 0)
@@ -817,16 +826,16 @@ def profile_dataset(df: pd.DataFrame, domain: str = "retail", requested_target: 
     cleaned_rows = max(1, len(cleaned_df) - exact_dup_count)
 
     if not suitability["is_suitable"]:
-        explanation = f"Dataset may not be fully suitable for {domain.capitalize()} forecasting. Reason: {' '.join(suitability['reasons'])}"
+        explanation = f"Dataset may not be fully suitable for {domain_clean.capitalize()} forecasting. Reason: {' '.join(suitability['reasons'])}"
     elif schema_res.is_ambiguous_target and not requested_target:
         explanation = schema_res.explanation
     elif len(suitability["warnings"]) > 0:
         explanation = f"Dataset is valid for forecasting with warnings. Note: {' '.join(suitability['warnings'])}"
     else:
-        explanation = f"Dataset is fully suitable for {domain.capitalize()} time-series forecasting."
+        explanation = f"Dataset is fully suitable for {domain_clean.capitalize()} time-series forecasting."
 
     return {
-        "domain": (domain or "retail").lower().strip(),
+        "domain": domain_clean,
         "row_count": n_rows,
         "column_count": n_cols,
         "columns": column_names,
@@ -845,6 +854,7 @@ def profile_dataset(df: pd.DataFrame, domain: str = "retail", requested_target: 
         "canonical_mapping": schema_res.canonical_mapping,
         "reverse_mapping": schema_res.reverse_mapping,
         "unique_timestamps": unique_timestamps,
+        "target_statistics": suitability.get("target_statistics", {}),
         "semantic_matches": suitability["semantic_matches"],
         "numeric_columns": classifications["numeric_columns"],
         "categorical_columns": classifications["categorical_columns"],

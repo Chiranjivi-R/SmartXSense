@@ -10,12 +10,38 @@ Strict Security & Integration Rules:
 
 from __future__ import annotations
 
+from collections import OrderedDict
+import hashlib
 from pathlib import Path
 import logging
+import threading
 import time
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+_FEATURES_CACHE_LOCK = threading.RLock()
+_RESOLVED_FEATURES_CACHE: OrderedDict[tuple, tuple[Path, dict[str, Any]]] = OrderedDict()
+_MAX_FEATURES_CACHE = 16
+
+
+def clear_resolved_features_cache(dataset_id: str | None = None) -> int:
+    """Evict entries from _RESOLVED_FEATURES_CACHE matching dataset_id, or all if None.
+
+    Returns the count of evicted cache entries.
+    """
+    evicted = 0
+    with _FEATURES_CACHE_LOCK:
+        if not dataset_id:
+            evicted = len(_RESOLVED_FEATURES_CACHE)
+            _RESOLVED_FEATURES_CACHE.clear()
+            return evicted
+        ds_str = str(dataset_id).strip()
+        keys_to_del = [k for k in _RESOLVED_FEATURES_CACHE if len(k) > 1 and str(k[1]) == ds_str]
+        for k in keys_to_del:
+            _RESOLVED_FEATURES_CACHE.pop(k, None)
+            evicted += 1
+    return evicted
 
 import pandas as pd
 
@@ -29,6 +55,12 @@ from ml_engine.models.artifact_store import (
     save_benchmark_cache,
     try_load_benchmark_cache,
     try_load_compatible_artifact,
+)
+from ml_engine.models.forecast_cache import (
+    compute_forecast_cache_key,
+    is_demo_dataset,
+    save_forecast_cache,
+    try_load_forecast_cache,
 )
 from ml_engine.models.capability_matrix import DEFAULT_COMPARE_MODELS as DEFAULT_COMPARISON_MODELS
 from ml_engine.models.future_forecasting import (
@@ -97,6 +129,28 @@ KNOWN_FORECAST_MODELS = frozenset({
 ALLOWED_SELECTION_METRICS = frozenset({"rmse", "mae", "mape"})
 MAX_COMPARE_MODELS = 6
 
+_FILE_HASH_LOCK = threading.Lock()
+_FILE_HASH_CACHE: dict[tuple[str, float, int], str] = {}
+
+
+def _get_file_content_hash(path: Path) -> str:
+    """Return cached SHA256 of a file by (path, mtime, size) to avoid redundant disk I/O."""
+    try:
+        res_p = path.resolve()
+        stat = res_p.stat()
+        key = (str(res_p), stat.st_mtime, stat.st_size)
+        with _FILE_HASH_LOCK:
+            if key in _FILE_HASH_CACHE:
+                return _FILE_HASH_CACHE[key]
+        h = hashlib.sha256(res_p.read_bytes()).hexdigest()
+        with _FILE_HASH_LOCK:
+            _FILE_HASH_CACHE[key] = h
+            if len(_FILE_HASH_CACHE) > 64:
+                _FILE_HASH_CACHE.pop(next(iter(_FILE_HASH_CACHE)))
+        return h
+    except Exception:
+        return ""
+
 
 def _artifact_response(*, used: bool, source: str, key: str | None = None) -> dict[str, Any]:
     payload: dict[str, Any] = {"used": used, "source": source}
@@ -145,27 +199,45 @@ def _attach_history(
                 prof = profile_dataset(train_df, domain=dom, requested_target=tgt)
 
                 ds_ctx = result.get("dataset_context") or {}
+                clean_sum = ds_ctx.get("cleaning_summary") or {}
+                raw_orig_rows = clean_sum.get("original_rows") or clean_sum.get("raw_row_count") or ds_ctx.get("rows_used") or total_obs
+                raw_orig_cols = clean_sum.get("original_columns") or prof.get("column_count")
+                det_time = clean_sum.get("detected_timestamp") or prof.get("time_column") or "timestamp"
+                det_tgt = clean_sum.get("detected_target") or ds_ctx.get("target") or tgt
+                det_preds = clean_sum.get("selected_predictors") or [
+                    c for c in train_df.columns
+                    if c not in {"timestamp", tgt, "calendar_region"}
+                    and not str(c).startswith("lag_")
+                    and not str(c).startswith("rolling_")
+                    and str(c) != "ewma_3"
+                ]
                 result["dataset_intelligence"] = {
                     "dataset_name": ds_ctx.get("dataset_name") or f"{dom.capitalize()} Dataset",
                     "dataset_id": ds_ctx.get("dataset_id"),
-                    "original_row_count": total_obs,
-                    "original_column_count": prof.get("column_count"),
-                    "cleaned_row_count": total_obs,
+                    "original_row_count": raw_orig_rows,
+                    "original_column_count": raw_orig_cols,
+                    "cleaned_row_count": clean_sum.get("final_observations") or clean_sum.get("final_cleaned_rows") or total_obs,
                     "training_observations": tr_obs,
                     "validation_observations": val_obs,
                     "test_observations": test_obs,
                     "forecast_horizon": result.get("horizon") if forecast_type == "future" else len(result.get("predictions") or []),
-                    "detected_time_column": prof.get("time_column") or "timestamp",
-                    "detected_target_column": prof.get("selected_target") or tgt,
+                    "detected_time_column": det_time,
+                    "detected_target_column": det_tgt,
                     "canonical_target": prof.get("canonical_target") or tgt,
+                    "predictors": det_preds,
+                    "frequency": ds_ctx.get("frequency") or prof.get("temporal_frequency"),
+                    "unit": result.get("unit") or ds_ctx.get("unit") or "Unspecified in source",
+                    "unit_label": result.get("unit_label") or ds_ctx.get("unit_label") or "",
+                    "unit_source": result.get("unit_source") or ds_ctx.get("unit_source") or "unspecified",
+                    "geographic_scope": ds_ctx.get("geography_label") or ds_ctx.get("location") or "All Geographies",
                     "unique_timestamps": prof.get("unique_timestamps"),
-                    "duplicate_rows_removed": prof.get("duplicate_rows_removed", 0),
-                    "duplicate_timestamps_handled": bool(prof.get("duplicate_timestamps_count", 0)),
-                    "duplicate_timestamps_count": prof.get("duplicate_timestamps_count", 0),
-                    "missing_values_handled": prof.get("missing_values_handled", 0),
-                    "excluded_features": prof.get("ignored_columns") or [],
-                    "excluded_reasons": prof.get("ignored_reasons") or {},
-                    "excluded_features_count": prof.get("excluded_features_count", 0),
+                    "duplicate_rows_removed": clean_sum.get("rows_removed", prof.get("duplicate_rows_removed", 0)),
+                    "duplicate_timestamps_handled": bool(clean_sum.get("duplicate_records_handled", prof.get("duplicate_timestamps_count", 0))),
+                    "duplicate_timestamps_count": clean_sum.get("duplicate_records_handled", prof.get("duplicate_timestamps_count", 0)),
+                    "missing_values_handled": clean_sum.get("missing_values_handled", prof.get("missing_values_handled", 0)),
+                    "excluded_features": clean_sum.get("excluded_columns") or prof.get("ignored_columns") or [],
+                    "excluded_reasons": clean_sum.get("excluded_reasons") or prof.get("ignored_reasons") or {},
+                    "excluded_features_count": len(clean_sum.get("excluded_columns") or []) if "excluded_columns" in clean_sum else prof.get("excluded_features_count", 0),
                     "final_forecasting_features_count": prof.get("final_forecasting_features_count"),
                     "domain_fit_score": prof.get("confidence"),
                     "domain_fit_label": prof.get("confidence_label"),
@@ -213,22 +285,20 @@ def _attach_llm_explanation(
         t_shap_start = time.perf_counter()
         shap_features = []
         if model_name in ("random_forest", "xgboost", "trend_xgboost", "hybrid"):
-            if domain == "electricity":
-                # For electricity forecasting, avoid synchronous execution of expensive detailed SHAP
-                # during the primary forecast request. Use available model-native feature
-                # importances for the immediate forecast response and LLM explanation.
-                # Detailed SHAP remains available via the dedicated explainability endpoint.
-                feat_imp = res.get("feature_importances") or {}
-                if isinstance(feat_imp, dict) and feat_imp:
-                    shap_features = [{"feature": k, "importance": round(float(v), 4)} for k, v in feat_imp.items()]
-                elif isinstance(feat_imp, list):
-                    shap_features = feat_imp
-            else:
+            feat_imp = res.get("feature_importances") or {}
+            if domain == "electricity" and isinstance(feat_imp, dict) and feat_imp:
+                shap_features = [{"feature": k, "importance": round(float(v), 4)} for k, v in feat_imp.items()]
+            elif domain == "electricity" and isinstance(feat_imp, list) and feat_imp:
+                shap_features = feat_imp
+
+            rows_hint = int(dataset_ctx.get("rows_used") or 0)
+            if not shap_features and (domain != "electricity" or rows_hint <= 15000):
                 try:
                     exp_res = explain_service({
                         "domain": domain,
                         "model": model_name,
                         "dataset_id": dataset_ctx.get("dataset_id"),
+                        "user_id": dataset_ctx.get("user_id"),
                         "features_dir": str(res.get("features_dir") or payload.get("features_dir") or ""),
                         "location": payload.get("location"),
                         "geo_filters": payload.get("geo_filters"),
@@ -419,6 +489,186 @@ def validate_features_directory(features_dir_input: str | Path) -> Path:
     return resolved_path
 
 
+def _resolve_features_frequency(features_dir: Path, domain: str) -> str | None:
+    """Resolve dataset cadence ('15min', '30min', 'h', 'D', 'W', 'MS') from metadata.json or train timestamps."""
+    import json
+    import pandas as pd
+
+    meta_path = Path(features_dir) / "metadata.json"
+    if meta_path.exists():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            freq = (
+                (meta.get("report") or meta.get("preparation_report") or {}).get("detected_frequency")
+                or meta.get("detected_frequency")
+            )
+            if freq:
+                return str(freq)
+        except Exception:
+            pass
+    if domain == "electricity":
+        train_p = Path(features_dir) / "train.parquet"
+        if train_p.exists():
+            try:
+                from ml_engine.features.electricity import infer_electricity_frequency
+                ts_df = pd.read_parquet(train_p, columns=["timestamp"])
+                return infer_electricity_frequency(ts_df["timestamp"])
+            except Exception:
+                pass
+    return "D" if domain == "retail" else None
+
+
+def _try_reuse_preprocessed_features(
+    ds_obj: Any,
+    domain: str,
+    target: str | None,
+    clean_loc: str | None,
+    valid_filters: dict[str, str],
+    path: Path,
+    dataset_hash: str,
+    *,
+    selected_predictors: list[str] | None = None,
+) -> tuple[Path, dict[str, Any]] | None:
+    """Attempt to reuse validated, pre-existing preprocessing feature artifacts for an uploaded dataset.
+
+    Returns (resolved_features_dir, context) if compatible and verified, or None to fall back to dynamic prep.
+    """
+    import json
+    import hashlib
+    import pandas as pd
+
+    # 1. Reject reuse if custom geographic scope or filters are requested (requires dynamic slice)
+    if clean_loc or valid_filters:
+        return None
+
+    # 2. Reject reuse if domain does not match
+    ds_domain = (getattr(ds_obj, "domain", None) or "").strip().lower()
+    if ds_domain != (domain or "").strip().lower():
+        return None
+
+    # 3. Check for completed preprocessing runs
+    if not hasattr(ds_obj, "preprocessing_runs") or not ds_obj.preprocessing_runs:
+        return None
+
+    # 4. Search for the latest successful run with features ready
+    latest_prep = None
+    lags_meta: dict[str, Any] | None = None
+    for p_run in reversed(ds_obj.preprocessing_runs):
+        if not getattr(p_run, "lags_generated_json", None):
+            continue
+        try:
+            meta = json.loads(p_run.lags_generated_json)
+            if meta.get("features_ready") is True and meta.get("features_dir"):
+                latest_prep = p_run
+                lags_meta = meta
+                break
+        except Exception:
+            continue
+
+    if not latest_prep or not lags_meta:
+        return None
+
+    # 5. Verify dataset identity matches the artifact run
+    if getattr(latest_prep, "dataset_id", None) != ds_obj.dataset_id:
+        return None
+
+    # 6. Verify source file existence and content hash freshness
+    if not path.exists():
+        return None
+    expected_content_hash = getattr(ds_obj, "content_hash", None)
+    if expected_content_hash:
+        try:
+            current_file_hash = _get_file_content_hash(path)
+            if current_file_hash != expected_content_hash:
+                # Source file was altered since upload/preprocessing; artifact is stale
+                return None
+        except Exception:
+            return None
+
+    # 7. Verify target, geography, and predictor config compatibility
+    art_target = lags_meta.get("target")
+    art_canonical = lags_meta.get("canonical_target")
+    if target:
+        target_str = str(target).strip()
+        if target_str not in (art_target, art_canonical):
+            # Incompatible target requested; fall back to dynamic prep
+            return None
+
+    art_loc = lags_meta.get("location")
+    if art_loc and str(art_loc).strip() not in ("All Geographies", ""):
+        return None
+    if selected_predictors is not None and isinstance(selected_predictors, list):
+        art_preds = lags_meta.get("selected_predictors")
+        if art_preds is not None and sorted(str(x) for x in art_preds) != sorted(str(x) for x in selected_predictors):
+            return None
+
+    # 8. Verify directory and required split files exist on disk
+    features_dir_raw = lags_meta.get("features_dir")
+    if not features_dir_raw:
+        return None
+    features_dir_path = Path(features_dir_raw)
+    if not features_dir_path.is_absolute():
+        project_root = Path(__file__).resolve().parents[3]
+        features_dir_path = (project_root / features_dir_path).resolve()
+
+    if not features_dir_path.exists() or not features_dir_path.is_dir():
+        return None
+
+    train_path = features_dir_path / "train.parquet"
+    test_path = features_dir_path / "test.parquet"
+    val_path = features_dir_path / "validation.parquet"
+    if not train_path.exists() or not test_path.exists():
+        return None
+
+    # 9. Read splits to verify readability and non-empty training history
+    try:
+        train_df = pd.read_parquet(train_path)
+        if len(train_df) == 0:
+            return None
+        test_df = pd.read_parquet(test_path)
+        if len(test_df) == 0:
+            return None
+        val_rows = len(pd.read_parquet(val_path)) if val_path.exists() else 0
+    except Exception:
+        return None
+
+    # 10. Construct validated directory and context
+    try:
+        resolved_dir = validate_features_directory(features_dir_path)
+    except Exception:
+        return None
+
+    from ml_engine.preprocessing.dynamic_prep import compute_dynamic_fingerprint
+    target_name = art_target or target or ("demand_mw" if domain == "electricity" else "sales")
+    fingerprint = compute_dynamic_fingerprint(
+        train_df, domain, target_name, "All Geographies", dataset_id=ds_obj.dataset_id
+    )
+    detected_freq = _resolve_features_frequency(resolved_dir, domain) or lags_meta.get("detected_frequency")
+
+    ctx = {
+        "dataset_id": ds_obj.dataset_id,
+        "user_id": getattr(ds_obj, "user_id", None),
+        "dataset_name": getattr(ds_obj, "filename", "dataset"),
+        "dataset_hash": dataset_hash,
+        "target": target_name,
+        "location": lags_meta.get("location") or "All Geographies",
+        "geography_label": lags_meta.get("location") or "All Geographies",
+        "frequency": detected_freq,
+        "rows_used": getattr(ds_obj, "row_count", None) or (len(train_df) + val_rows + len(test_df)),
+        "fingerprint": fingerprint,
+        "unit": lags_meta.get("unit", "Unspecified in source"),
+        "unit_source": lags_meta.get("unit_source", "unspecified"),
+        "unit_label": lags_meta.get("unit_label", ""),
+        "allow_aggregate": bool(lags_meta.get("allow_aggregate", False)),
+        "aggregation_disabled_reason": str(lags_meta.get("aggregation_disabled_reason", "")),
+        "coverage_meta": dict(lags_meta.get("coverage_meta", {})),
+        "cleaning_summary": dict(lags_meta.get("preprocessing_summary", {})),
+        "is_multiseries": bool(lags_meta.get("is_multiseries", False)),
+        "reused_artifact": True,
+    }
+    return resolved_dir, ctx
+
+
 def resolve_dynamic_features_and_context(payload: dict[str, Any]) -> tuple[Path, dict[str, Any]]:
     """Resolve features directory and construct dataset context (supporting demo, pre-built dirs, and custom uploads)."""
     import hashlib
@@ -432,6 +682,8 @@ def resolve_dynamic_features_and_context(payload: dict[str, Any]) -> tuple[Path,
     target = payload.get("target")
     location = payload.get("location")
     geo_filters = payload.get("geo_filters")
+    req_time_col = payload.get("time_column") or payload.get("timeColumn")
+    req_predictors = payload.get("predictors") or payload.get("selected_predictors")
     features_dir_input = payload.get("features_dir")
 
     clean_loc = str(location).strip() if not _is_no_filter_val(location) else None
@@ -441,15 +693,50 @@ def resolve_dynamic_features_and_context(payload: dict[str, Any]) -> tuple[Path,
             if not _is_no_filter_val(v):
                 valid_filters[k] = str(v).strip()
 
+    dataset_clean = str(dataset_id).strip() if dataset_id else None
+    is_demo = is_demo_dataset(dataset_clean) or (dataset_clean in ("demo_retail", "demo_electricity", *DEMO_FEATURE_DIRS))
+    request_user_id = payload.get("user_id")
+
+    cache_lookup_key = str(dataset_clean or features_dir_input or ("demo_retail" if domain == "retail" else "demo_electricity"))
+    effective_user = str(request_user_id or "_public_") if not is_demo else "_public_"
+    pred_key = tuple(sorted(str(x) for x in req_predictors)) if isinstance(req_predictors, list) else ()
+    feature_cache_key = (
+        effective_user,
+        cache_lookup_key,
+        domain,
+        str(target or ""),
+        clean_loc,
+        tuple(sorted(valid_filters.items())),
+        str(req_time_col or ""),
+        pred_key,
+    )
+
+    with _FEATURES_CACHE_LOCK:
+        if feature_cache_key in _RESOLVED_FEATURES_CACHE:
+            cached_dir, cached_ctx = _RESOLVED_FEATURES_CACHE[feature_cache_key]
+            if (cached_dir / "train.parquet").exists():
+                _RESOLVED_FEATURES_CACHE.move_to_end(feature_cache_key)
+                return cached_dir, dict(cached_ctx)
+            else:
+                del _RESOLVED_FEATURES_CACHE[feature_cache_key]
+
+    def _store_and_return(r_dir: Path, r_ctx: dict[str, Any]) -> tuple[Path, dict[str, Any]]:
+        if not r_ctx.get("frequency"):
+            r_ctx["frequency"] = _resolve_features_frequency(r_dir, domain)
+        with _FEATURES_CACHE_LOCK:
+            _RESOLVED_FEATURES_CACHE[feature_cache_key] = (r_dir, dict(r_ctx))
+            if len(_RESOLVED_FEATURES_CACHE) > _MAX_FEATURES_CACHE:
+                _RESOLVED_FEATURES_CACHE.popitem(last=False)
+        return r_dir, r_ctx
+
     # Priority 1: Check if dataset_id corresponds to a user-uploaded database dataset
     ds_obj = None
-    if dataset_id and dataset_id not in ("demo_retail", "demo_electricity") and dataset_id not in DEMO_FEATURE_DIRS:
-        try:
-            ds_obj = owned_dataset(dataset_id)
-        except Exception as _e:
-            import logging
-            logging.getLogger(__name__).warning("owned_dataset lookup failed for %s: %s", dataset_id, _e, exc_info=True)
-            ds_obj = None
+    if dataset_clean and not is_demo:
+        # SEC-01: Enforce authentication and ownership.
+        # Unauthenticated requests are strictly prohibited from accessing private datasets.
+        if not request_user_id:
+            raise DatasetError(f"Dataset '{dataset_clean}' not found", 404)
+        ds_obj = owned_dataset(dataset_clean, user_id=request_user_id)
 
     if ds_obj is not None and not isinstance(ds_obj, dict):
         if not target and hasattr(ds_obj, "preprocessing_runs") and ds_obj.preprocessing_runs:
@@ -467,13 +754,27 @@ def resolve_dynamic_features_and_context(payload: dict[str, Any]) -> tuple[Path,
         dataset_name = ds_obj.filename
         content_h = getattr(ds_obj, "content_hash", None)
         if not content_h and path.exists():
-            content_h = hashlib.sha256(path.read_bytes()).hexdigest()
+            content_h = _get_file_content_hash(path)
         dataset_hash = (content_h or ds_obj.dataset_id)[:12]
 
         if clean_loc or valid_filters:
             geo_meta = get_geographic_hierarchy(frame)
             if not geo_meta.get("has_geography"):
                 raise MLError("Location-specific forecasting is unavailable for this dataset (no location or geographic column found).", code=400)
+
+        # Check if validated, pre-existing preprocessing feature artifacts can be reused safely
+        reused = _try_reuse_preprocessed_features(
+            ds_obj,
+            domain,
+            target,
+            clean_loc,
+            valid_filters,
+            path,
+            dataset_hash,
+            selected_predictors=req_predictors if isinstance(req_predictors, list) else None,
+        )
+        if reused is not None:
+            return _store_and_return(*reused)
 
         try:
             prep_res = prepare_dynamic_dataset(
@@ -507,11 +808,23 @@ def resolve_dynamic_features_and_context(payload: dict[str, Any]) -> tuple[Path,
                     "test_observations": 0,
                 }
                 raise MLError(err.message, code=400, data=na_data) from err
-            raise MLError(err.message, code=err.code) from err
+            else:
+                na_data = {
+                    "status": "N/A",
+                    "reason_code": "PREPROCESSING_ERROR",
+                    "total_records": len(frame) if "frame" in locals() and frame is not None else 0,
+                    "training_observations": 0,
+                    "training_rows": 0,
+                    "validation_observations": 0,
+                    "test_observations": 0,
+                    "reason": str(err),
+                }
+                raise MLError(err.message, code=err.code, data=na_data) from err
 
         resolved_dir = validate_features_directory(prep_res["features_dir"])
         ctx = {
             "dataset_id": ds_obj.dataset_id,
+            "user_id": getattr(ds_obj, "user_id", None),
             "dataset_name": dataset_name,
             "dataset_hash": dataset_hash,
             "target": prep_res["target"],
@@ -527,7 +840,7 @@ def resolve_dynamic_features_and_context(payload: dict[str, Any]) -> tuple[Path,
             "coverage_meta": prep_res.get("coverage_meta", {}),
             "is_multiseries": prep_res.get("is_multiseries", False),
         }
-        return resolved_dir, ctx
+        return _store_and_return(resolved_dir, ctx)
 
     # Priority 2: Demo Datasets
     raw_key = dataset_id or features_dir_input or ("demo_retail" if domain == "retail" else "demo_electricity")
@@ -582,7 +895,7 @@ def resolve_dynamic_features_and_context(payload: dict[str, Any]) -> tuple[Path,
                 "coverage_meta": prep_res.get("coverage_meta", {}),
                 "is_multiseries": prep_res.get("is_multiseries", False),
             }
-            return dyn_dir, ctx
+            return _store_and_return(dyn_dir, ctx)
 
         det_target = target or ("sales" if domain == "retail" or "sales" in train_df.columns else "demand_mw")
         ctx = {
@@ -602,7 +915,7 @@ def resolve_dynamic_features_and_context(payload: dict[str, Any]) -> tuple[Path,
             "coverage_meta": {},
             "is_multiseries": False,
         }
-        return resolved_dir, ctx
+        return _store_and_return(resolved_dir, ctx)
 
     # Priority 3: Direct Feature Directory Input (e.g. test mock_features_dir or materialized split path)
     if features_dir_input and not str(features_dir_input).startswith("demo_"):
@@ -633,7 +946,7 @@ def resolve_dynamic_features_and_context(payload: dict[str, Any]) -> tuple[Path,
                         "rows_used": prep_res["rows_used"],
                         "fingerprint": prep_res["fingerprint"],
                     }
-                    return dyn_dir, ctx
+                    return _store_and_return(dyn_dir, ctx)
 
                 train_bytes = (resolved_dir / "train.parquet").read_bytes()
                 dataset_h = hashlib.sha256(train_bytes).hexdigest()[:12]
@@ -658,7 +971,7 @@ def resolve_dynamic_features_and_context(payload: dict[str, Any]) -> tuple[Path,
                     "rows_used": len(train_df),
                     "fingerprint": resolved_dir.name,
                 }
-                return resolved_dir, ctx
+                return _store_and_return(resolved_dir, ctx)
         except MLError as err:
             if err.code == 400 or "traversal" in str(err).lower():
                 raise
@@ -669,7 +982,9 @@ def resolve_dynamic_features_and_context(payload: dict[str, Any]) -> tuple[Path,
         raise MLError("Missing dataset identifier or features_dir", code=400)
 
     try:
-        ds_obj = owned_dataset(lookup_key)
+        if not is_demo and not request_user_id and str(lookup_key).strip() not in ("demo_retail", "demo_electricity"):
+            raise DatasetError(f"Dataset '{lookup_key}' not found", 404)
+        ds_obj = owned_dataset(lookup_key, user_id=request_user_id if not is_demo else None)
         if isinstance(ds_obj, dict):
             resolved_dir = validate_features_directory(f"demo_{domain}")
             train_df = pd.read_parquet(resolved_dir / "train.parquet") if (resolved_dir / "train.parquet").exists() else pd.DataFrame()
@@ -698,7 +1013,7 @@ def resolve_dynamic_features_and_context(payload: dict[str, Any]) -> tuple[Path,
                     "rows_used": prep_res["rows_used"],
                     "fingerprint": prep_res["fingerprint"],
                 }
-                return dyn_dir, ctx
+                return _store_and_return(dyn_dir, ctx)
 
             ctx = {
                 "dataset_id": ds_obj.get("dataset_id", lookup_key),
@@ -710,7 +1025,7 @@ def resolve_dynamic_features_and_context(payload: dict[str, Any]) -> tuple[Path,
                 "rows_used": len(train_df),
                 "fingerprint": resolved_dir.name,
             }
-            return resolved_dir, ctx
+            return _store_and_return(resolved_dir, ctx)
         elif ds_obj is not None:
             if not target and hasattr(ds_obj, "preprocessing_runs") and ds_obj.preprocessing_runs:
                 try:
@@ -728,7 +1043,7 @@ def resolve_dynamic_features_and_context(payload: dict[str, Any]) -> tuple[Path,
             dataset_id = ds_obj.dataset_id
             content_h = getattr(ds_obj, "content_hash", None)
             if not content_h and path.exists():
-                content_h = hashlib.sha256(path.read_bytes()).hexdigest()
+                content_h = _get_file_content_hash(path)
             dataset_hash = (content_h or ds_obj.dataset_id)[:12]
 
             clean_loc = str(location).strip() if not _is_no_filter_val(location) else None
@@ -776,7 +1091,7 @@ def resolve_dynamic_features_and_context(payload: dict[str, Any]) -> tuple[Path,
                 "rows_used": prep_res["rows_used"],
                 "fingerprint": prep_res["fingerprint"],
             }
-            return resolved_dir, ctx
+            return _store_and_return(resolved_dir, ctx)
 
     except DatasetError as err:
         raise MLError(err.message, code=err.code) from err
@@ -899,7 +1214,70 @@ def forecast_service(payload: dict[str, Any]) -> dict[str, Any]:
                 if r_item.get("model") == "trend_xgboost":
                     residual_ar = r_item.get("configuration", {}).get("residual_ar")
 
+    expected_config = expected_configuration_for_request(
+        model_key=model_name,
+        domain=domain,
+        order=order,
+        seasonal_order=seasonal_order,
+        training_window=training_window,
+        n_estimators=n_estimators,
+        max_depth=max_depth,
+        learning_rate=learning_rate,
+        components=components,
+        hybrid_weighting=hybrid_weighting,
+        residual_ar=residual_ar,
+        features_dir=features_dir,
+    )
+
     artifacts_root = _resolve_artifacts_root()
+
+    target_ds_id = dataset_ctx.get("dataset_id") or payload.get("dataset_id") or f"demo_{domain}"
+    is_demo = is_demo_dataset(target_ds_id)
+    verified_user_id = None if is_demo else dataset_ctx.get("user_id")
+    dataset_fp = dataset_ctx.get("fingerprint")
+    if not dataset_fp:
+        from ml_engine.models.artifact_store import compute_dataset_fingerprint
+        dataset_fp = compute_dataset_fingerprint(features_dir)
+
+    if not force_retrain:
+        try:
+            cache_key = compute_forecast_cache_key(
+                domain=domain,
+                dataset_id=target_ds_id,
+                features_id=dataset_ctx.get("features_id") or features_dir.name,
+                dataset_fingerprint=dataset_fp,
+                model_name=model_name,
+                configuration=expected_config,
+                prediction_limit=prediction_limit,
+                target=payload.get("target") or dataset_ctx.get("target"),
+                location=dataset_ctx.get("location") or payload.get("location"),
+                geo_filters=payload.get("geo_filters"),
+                user_id=verified_user_id,
+                forecast_type="test",
+                dataset_content_hash=dataset_ctx.get("dataset_hash"),
+            )
+            cached_envelope = try_load_forecast_cache(
+                domain=domain,
+                key=cache_key,
+                artifacts_root=artifacts_root,
+                expected_fingerprint=dataset_fp,
+                expected_model=model_name,
+                expected_forecast_type="test",
+            )
+            if cached_envelope is not None and "forecast" in cached_envelope:
+                cached_res = dict(cached_envelope["forecast"])
+                cached_res["execution"] = {
+                    "artifact_reused": True,
+                    "training_performed": False,
+                    "execution_time_ms": 0.5,
+                    "cached": True,
+                }
+                if raw_model == "auto_select":
+                    cached_res["auto_selected"] = True
+                    cached_res["selection_reason"] = selection_reason
+                return cached_res
+        except Exception as _c_err:
+            logger.debug("Cache lookup bypassed in forecast_service: %s", _c_err)
 
     start_time = time.perf_counter()
     try:
@@ -968,6 +1346,34 @@ def forecast_service(payload: dict[str, Any]) -> dict[str, Any]:
             features_dir=features_dir,
             selection_method=selection_method,
         )
+
+        # Cache completed forecast response for fast retrieval
+        try:
+            from ml_engine.models.artifact_store import compute_dataset_fingerprint
+            target_ds_id = dataset_ctx.get("dataset_id") or payload.get("dataset_id") or f"demo_{domain}"
+            is_demo = is_demo_dataset(target_ds_id)
+            verified_user_id = None if is_demo else dataset_ctx.get("user_id")
+
+            save_forecast_cache(
+                forecast_result=res,
+                domain=domain,
+                dataset_id=target_ds_id,
+                features_id=dataset_ctx.get("features_id") or features_dir.name,
+                dataset_fingerprint=dataset_ctx.get("fingerprint") or compute_dataset_fingerprint(features_dir),
+                model_name=model_name,
+                configuration=expected_config,
+                prediction_limit=prediction_limit,
+                target=res.get("target") or dataset_ctx.get("target"),
+                location=dataset_ctx.get("location") or payload.get("location"),
+                geo_filters=payload.get("geo_filters"),
+                user_id=verified_user_id,
+                dataset_content_hash=dataset_ctx.get("dataset_hash"),
+                artifacts_root=artifacts_root,
+                forecast_type="test",
+            )
+        except Exception as _cache_exc:
+            logger.warning("Failed to save forecast cache for dataset %s: %s", dataset_ctx.get("dataset_id"), _cache_exc, exc_info=True)
+
         return res
 
     except TrainerError as err:
@@ -1018,6 +1424,7 @@ def _obtain_fitted_model_for_inference(
         components=components,
         hybrid_weighting=hybrid_weighting,
         residual_ar=residual_ar,
+        features_dir=features_dir,
     )
     features_id = derive_features_id(features_dir)
     dataset_fingerprint = compute_dataset_fingerprint(features_dir)
@@ -1128,6 +1535,7 @@ def _obtain_fitted_model_for_inference(
                 max_depth=max_depth,
                 learning_rate=learning_rate,
                 residual_ar=residual_ar,
+                features_dir=features_dir,
             )
             comp_loaded = None
             if not force_retrain and is_persistence_supported(comp):
@@ -1393,6 +1801,73 @@ def future_forecast_service(payload: dict[str, Any]) -> dict[str, Any]:
     components = payload.get("components")
     hybrid_weighting = payload.get("hybrid_weighting", "inverse_rmse")
 
+    expected_config = expected_configuration_for_request(
+        model_key=model_name,
+        domain=domain,
+        order=order,
+        seasonal_order=seasonal_order,
+        training_window=training_window,
+        n_estimators=n_estimators,
+        max_depth=max_depth,
+        learning_rate=learning_rate,
+        components=components,
+        hybrid_weighting=hybrid_weighting,
+        residual_ar=residual_ar,
+        features_dir=features_dir,
+    )
+
+    artifacts_root = _resolve_artifacts_root()
+
+    target_ds_id = dataset_ctx.get("dataset_id") or payload.get("dataset_id") or f"demo_{domain}"
+    is_demo = is_demo_dataset(target_ds_id)
+    verified_user_id = None if is_demo else dataset_ctx.get("user_id")
+    dataset_fp = dataset_ctx.get("fingerprint")
+    if not dataset_fp:
+        from ml_engine.models.artifact_store import compute_dataset_fingerprint
+        dataset_fp = compute_dataset_fingerprint(features_dir)
+
+    if not force_retrain:
+        try:
+            future_cache_key = compute_forecast_cache_key(
+                domain=domain,
+                dataset_id=target_ds_id,
+                features_id=dataset_ctx.get("features_id") or features_dir.name,
+                dataset_fingerprint=dataset_fp,
+                model_name=model_name,
+                configuration=expected_config,
+                prediction_limit=horizon,
+                target=payload.get("target") or dataset_ctx.get("target"),
+                location=dataset_ctx.get("location") or payload.get("location"),
+                geo_filters=payload.get("geo_filters"),
+                user_id=verified_user_id,
+                forecast_type="future",
+                horizon=horizon,
+                dataset_content_hash=dataset_ctx.get("dataset_hash"),
+            )
+            cached_future = try_load_forecast_cache(
+                domain=domain,
+                key=future_cache_key,
+                artifacts_root=artifacts_root,
+                expected_fingerprint=dataset_fp,
+                expected_model=model_name,
+                expected_forecast_type="future",
+                expected_horizon=horizon,
+            )
+            if cached_future is not None and "forecast" in cached_future:
+                cached_res = dict(cached_future["forecast"])
+                cached_res["execution"] = {
+                    "artifact_reused": True,
+                    "training_performed": False,
+                    "execution_time_ms": 0.5,
+                    "cached": True,
+                }
+                if raw_model == "auto_select":
+                    cached_res["auto_selected"] = True
+                    cached_res["selection_reason"] = "Best validation performance"
+                return cached_res
+        except Exception as _f_err:
+            logger.debug("Cache lookup bypassed in future_forecast_service: %s", _f_err)
+
     try:
         model, artifact_info, val_metrics, test_metrics = _obtain_fitted_model_for_inference(
             domain=domain,
@@ -1443,6 +1918,7 @@ def future_forecast_service(payload: dict[str, Any]) -> dict[str, Any]:
             components=getattr(model, "components", components),
             hybrid_weighting=hybrid_weighting,
             residual_ar=residual_ar,
+            features_dir=features_dir,
         )
         if "comp_res" in locals() and isinstance(comp_res, dict):
             result["validation_benchmark"] = comp_res
@@ -1461,6 +1937,31 @@ def future_forecast_service(payload: dict[str, Any]) -> dict[str, Any]:
             features_dir=features_dir,
             selection_method=selection_method,
         )
+
+        # Cache completed future forecast response for fast retrieval
+        try:
+            save_forecast_cache(
+                forecast_result=result,
+                domain=domain,
+                dataset_id=target_ds_id,
+                features_id=dataset_ctx.get("features_id") or features_dir.name,
+                dataset_fingerprint=dataset_fp,
+                model_name=model_name,
+                configuration=expected_config,
+                prediction_limit=horizon,
+                target=result.get("target") or dataset_ctx.get("target"),
+                location=dataset_ctx.get("location") or payload.get("location"),
+                geo_filters=payload.get("geo_filters"),
+                user_id=verified_user_id,
+                dataset_content_hash=dataset_ctx.get("dataset_hash"),
+                artifacts_root=artifacts_root,
+                forecast_type="future",
+                horizon=horizon,
+                frequency=result.get("frequency"),
+            )
+        except Exception as _c_save_err:
+            logger.warning("Failed to save future forecast cache: %s", _c_save_err, exc_info=True)
+
         return result
 
     except FutureForecastError as err:
@@ -1591,11 +2092,13 @@ def compare_service(payload: dict[str, Any]) -> dict[str, Any]:
                 model_key=m,
                 domain=domain,
                 residual_ar=bool(p.has_hourly_lag_structure),
+                features_dir=features_dir,
             )
         else:
             configurations[m] = expected_configuration_for_request(
                 model_key=m,
                 domain=domain,
+                features_dir=features_dir,
             )
 
     cached_benchmark = try_load_benchmark_cache(
@@ -1622,10 +2125,12 @@ def compare_service(payload: dict[str, Any]) -> dict[str, Any]:
                 "status": "Benchmark Reused",
                 "execution_time_ms": exec_time_ms,
             },
+            "failed_models": cached_benchmark.get("failed_models", []),
             "dataset_context": dataset_ctx,
         }
 
     reports = []
+    failed_models: list[dict[str, str]] = []
     for m in candidate_models:
         try:
             if m == "trend_xgboost":
@@ -1671,7 +2176,12 @@ def compare_service(payload: dict[str, Any]) -> dict[str, Any]:
                 )
             reports.append(report)
         except Exception as err:
-            raise MLError(f"Failed to evaluate candidate model '{m}': {err}", code=400) from err
+            logger.warning("Candidate model '%s' failed during comparison and will be skipped: %s", m, err)
+            failed_models.append({"model": m, "status": "failed", "reason": str(err)})
+
+    if not reports:
+        failure_summary = "; ".join(f"{f['model']}: {f['reason']}" for f in failed_models) or "No compatible models produced valid metrics."
+        raise MLError(f"All candidate models failed evaluation: {failure_summary}", code=400)
 
     for r in reports:
         m_name = r.get("model") or r.get("model_name")
@@ -1717,6 +2227,7 @@ def compare_service(payload: dict[str, Any]) -> dict[str, Any]:
             "status": "Benchmark Computed",
             "execution_time_ms": exec_time_ms,
         },
+        "failed_models": failed_models,
         "dataset_context": {
             **dataset_ctx,
             "model": comparison_res["recommended_model"],
@@ -1765,6 +2276,7 @@ def _load_or_train_for_shap(
                 n_estimators=n_estimators,
                 max_depth=max_depth,
                 learning_rate=learning_rate,
+                features_dir=features_dir,
             )
             features_id = derive_features_id(features_dir)
             dataset_fingerprint = compute_dataset_fingerprint(features_dir)
@@ -2044,6 +2556,25 @@ def explain_service(payload: dict[str, Any]) -> dict[str, Any]:
         explanation["shap_features_count"] = len(clean_features)
         explanation["forbidden_features_count"] = len(raw_shap_features) - len(clean_features)
         explanation["consistency_status"] = "VERIFIED"
+
+        try:
+            from ml_engine.models.forecast_cache import is_demo_dataset, update_forecast_cache_explanation
+            target_ds_id = dataset_ctx.get("dataset_id") or payload.get("dataset_id") or f"demo_{domain}"
+            is_demo = is_demo_dataset(target_ds_id)
+            verified_user_id = None if is_demo else dataset_ctx.get("user_id")
+
+            update_forecast_cache_explanation(
+                domain=domain,
+                dataset_id=target_ds_id,
+                explanation=explanation,
+                location=dataset_ctx.get("location") or payload.get("location"),
+                model=model_name,
+                user_id=verified_user_id,
+                artifacts_root=_resolve_artifacts_root(),
+            )
+        except Exception as _exp_cache_exc:
+            logger.debug("Failed to update forecast cache explanation: %s", _exp_cache_exc)
+
         return explanation
 
     except Exception as exc:
@@ -2134,3 +2665,85 @@ def delete_history_run_service(run_id: str) -> dict[str, Any]:
     except Exception as err:
         raise MLError("Unable to delete forecast history run", code=500) from err
     return {"deleted": True, "run_id": run_id}
+
+
+def get_latest_forecast_service(
+    *,
+    dataset_id: str,
+    user_id: str | None = None,
+    model: str | None = None,
+    location: str | None = None,
+    domain: str | None = None,
+) -> dict[str, Any]:
+    """Retrieve the latest cached forecast response for a dataset without re-running ML pipelines."""
+    from .dataset_service import DatasetError, owned_dataset
+    from ml_engine.models.forecast_cache import get_latest_forecast_for_dataset
+
+    if not dataset_id or not str(dataset_id).strip():
+        raise MLError("Missing required parameter 'dataset_id'", code=400)
+
+    dataset_clean = str(dataset_id).strip()
+    from ml_engine.models.forecast_cache import is_demo_dataset
+    is_demo = is_demo_dataset(dataset_clean)
+
+    # SEC-01: Enforce authentication and ownership.
+    # Unauthenticated requests are strictly prohibited from retrieving private dataset forecasts.
+    # Only explicitly supported demo datasets can be retrieved without an authenticated user_id.
+    if not is_demo and not user_id:
+        raise DatasetError(f"Dataset '{dataset_clean}' not found", 404)
+
+    dataset = owned_dataset(dataset_clean, user_id if not is_demo else None)
+
+    # Resolve domain and content hash from the verified dataset object
+    if isinstance(dataset, dict):
+        ds_domain = dataset.get("domain", "retail")
+        ds_content_hash = dataset.get("content_hash") or f"demo_{ds_domain}_hash"
+        ds_user_id = None
+    else:
+        ds_domain = dataset.domain
+        ds_content_hash = getattr(dataset, "content_hash", None)
+        ds_user_id = dataset.user_id
+        if not ds_content_hash and dataset.file_path:
+            p = Path(dataset.file_path)
+            if p.is_file():
+                ds_content_hash = _get_file_content_hash(p)
+
+    if domain and str(domain).lower().strip() != str(ds_domain).lower().strip():
+        raise MLError(f"Dataset domain '{ds_domain}' does not match requested domain '{domain}'", code=400)
+
+    artifacts_root = _resolve_artifacts_root()
+    clean_model = str(model).lower().strip() if model and str(model).strip() and str(model).strip().lower() != "auto_select" else None
+    clean_loc = str(location).strip() if location and str(location).strip() and str(location).strip().lower() not in ("__all__", "all", "all geographies", "all_geographies", "none", "") else None
+
+    cached = get_latest_forecast_for_dataset(
+        domain=ds_domain,
+        dataset_id=dataset_clean,
+        user_id=ds_user_id,
+        model=clean_model,
+        location=clean_loc,
+        expected_dataset_content_hash=ds_content_hash,
+        artifacts_root=artifacts_root,
+    )
+
+    if cached is None:
+        return {
+            "has_forecast": False,
+            "dataset_id": dataset_clean,
+            "domain": ds_domain,
+            "message": "No valid cached forecast available for this dataset configuration.",
+        }
+
+    forecast_data = cached.get("forecast", {})
+    explanation_data = cached.get("explanation")
+
+    return {
+        "has_forecast": True,
+        "retrieved_from_storage": True,
+        "cached_at": cached.get("cached_at"),
+        "cache_key": cached.get("cache_key"),
+        "model": cached.get("model"),
+        "domain": cached.get("domain"),
+        "dataset_id": dataset_clean,
+        "forecast": forecast_data,
+        "explanation": explanation_data,
+    }

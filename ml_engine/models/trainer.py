@@ -89,6 +89,56 @@ DEFAULT_SEASONAL_PERIODS = {
 }
 
 
+def resolve_electricity_seasonal_params(
+    domain: str,
+    *,
+    train_df: pd.DataFrame | None = None,
+    features_dir: Path | str | None = None,
+    detected_frequency: str | None = None,
+) -> tuple[str, int, tuple[int, int, int, int], int]:
+    """Return (freq, seasonal_naive_period, sarima_seasonal_order, sarima_window) aligned to cadence."""
+    if domain != "electricity":
+        return "D", DEFAULT_SEASONAL_PERIODS.get(domain, 7), (0, 1, 1, 24), 8760
+
+    freq = detected_frequency
+    if not freq and features_dir is not None:
+        meta_path = Path(features_dir) / "metadata.json"
+        if meta_path.exists():
+            try:
+                import json
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                freq = (
+                    (meta.get("report") or meta.get("preparation_report") or {}).get("detected_frequency")
+                    or meta.get("detected_frequency")
+                )
+            except Exception:
+                freq = None
+        if not freq and (Path(features_dir) / "train.parquet").exists():
+            try:
+                from ml_engine.features.electricity import infer_electricity_frequency
+                ts_only = pd.read_parquet(Path(features_dir) / "train.parquet", columns=["timestamp"])
+                freq = infer_electricity_frequency(ts_only["timestamp"])
+            except Exception:
+                freq = None
+    if not freq and train_df is not None and "timestamp" in train_df.columns and len(train_df) >= 3:
+        try:
+            from ml_engine.features.electricity import infer_electricity_frequency
+            freq = infer_electricity_frequency(train_df["timestamp"])
+        except Exception:
+            freq = None
+    freq = freq or "h"
+    mapping: dict[str, tuple[int, tuple[int, int, int, int], int]] = {
+        "15min": (96, (0, 1, 1, 24), 2880),
+        "30min": (48, (0, 1, 1, 24), 2880),
+        "h": (24, (0, 1, 1, 24), 8760),
+        "D": (7, (0, 1, 1, 7), 1095),
+        "W": (4, (0, 1, 1, 4), 520),
+        "MS": (12, (0, 1, 1, 12), 240),
+    }
+    period, s_order, win = mapping.get(freq, (24, (0, 1, 1, 24), 8760))
+    return freq, period, s_order, win
+
+
 def _train_and_predict_single_model(
     *,
     model_key: str,
@@ -139,9 +189,23 @@ def _train_and_predict_single_model(
         app_res = assess_model_applicability(train_df, target_column=target_column, domain=domain)["models"].get(model_key)
         if app_res and not app_res["eligible"]:
             raise TrainerError(f"Model '{model_key}' is not applicable: [{app_res['reason_code']}] {app_res['reason']}")
+        _, def_period, def_sarima_seasonal, def_sarima_window = resolve_electricity_seasonal_params(
+            domain,
+            train_df=train_df,
+        )
         effective_order = (0, 1, 1) if (model_key == "sarima" and order == (1, 1, 1) and seasonal_order is None) else order
-        effective_seasonal = (0, 1, 1, 24) if (model_key == "sarima" and seasonal_order is None) else seasonal_order
-        effective_window = 8760 if (model_key == "sarima" and training_window is None) else training_window
+        effective_seasonal = def_sarima_seasonal if (model_key == "sarima" and seasonal_order is None) else seasonal_order
+        effective_window = def_sarima_window if (model_key == "sarima" and training_window is None) else training_window
+
+        # Avoid statsmodels SARIMA convergence failure when train length < 2 seasonal periods
+        if (
+            model_key == "sarima"
+            and effective_seasonal is not None
+            and len(effective_seasonal) == 4
+            and effective_seasonal[3] > 1
+            and len(train_df) < (2 * effective_seasonal[3] + 4)
+        ):
+            effective_seasonal = None
 
         configuration["order"] = list(effective_order)
         if effective_seasonal is not None:
@@ -165,7 +229,8 @@ def _train_and_predict_single_model(
         if model_key == "naive":
             period = 1
         else:
-            period = seasonal_period if seasonal_period is not None else DEFAULT_SEASONAL_PERIODS[domain]
+            _, def_period, _, _ = resolve_electricity_seasonal_params(domain, train_df=train_df)
+            period = seasonal_period if seasonal_period is not None else def_period
         configuration["seasonal_period"] = period
         naive_model = NaiveForecaster(seasonal_period=period)
         naive_model.fit(train_df, target_column=target_column)
@@ -1146,6 +1211,8 @@ def expected_configuration_for_request(
     residual_ar_weights: dict[str, float] | None = None,
     components: list[str] | None = None,
     hybrid_weighting: str = "inverse_rmse",
+    detected_frequency: str | None = None,
+    features_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Mirror trainer configuration keys so artifact fingerprints match training saves."""
     model_key = model_key.lower().strip()
@@ -1160,10 +1227,16 @@ def expected_configuration_for_request(
             "weighting": hybrid_weighting,
         }
 
+    _, def_period, def_sarima_seasonal, def_sarima_window = resolve_electricity_seasonal_params(
+        domain,
+        features_dir=features_dir,
+        detected_frequency=detected_frequency,
+    )
+
     if model_key in ("arima", "sarima"):
         effective_order = (0, 1, 1) if (model_key == "sarima" and order == (1, 1, 1) and seasonal_order is None) else order
-        effective_seasonal = (0, 1, 1, 24) if (model_key == "sarima" and seasonal_order is None) else seasonal_order
-        effective_window = 8760 if (model_key == "sarima" and training_window is None) else training_window
+        effective_seasonal = def_sarima_seasonal if (model_key == "sarima" and seasonal_order is None) else seasonal_order
+        effective_window = def_sarima_window if (model_key == "sarima" and training_window is None) else training_window
 
         cfg: dict[str, Any] = {"order": list(effective_order)}
         if effective_seasonal is not None:
@@ -1174,7 +1247,7 @@ def expected_configuration_for_request(
     if model_key == "naive":
         return {"seasonal_period": 1}
     if model_key == "seasonal_naive":
-        period = seasonal_period if seasonal_period is not None else DEFAULT_SEASONAL_PERIODS[domain]
+        period = seasonal_period if seasonal_period is not None else def_period
         return {"seasonal_period": period}
     if model_key == "random_forest":
         resolved_target_transform = target_transform if target_transform is not None else ("log1p" if domain == "retail" else None)

@@ -22,6 +22,12 @@ const APPLICABILITY_KEYWORDS = [
   'unique timestamps',
   'at least 3 are required',
   'no records found for the selected location',
+  'no parseable date/time column',
+  'zero numeric values',
+  '0 observations',
+  'zero observations',
+  'timestamps could not be parsed',
+  'preprocessing failed',
 ];
 
 /**
@@ -107,15 +113,24 @@ export function parseApplicabilityDetails(errMessage, context = null) {
   if (trainObs == null && typeof errMessage === 'string') {
     const trainMatch =
       errMessage.match(/(\d+)\s+usable training observations? available/i) ||
-      errMessage.match(/(\d+)\s+usable training observations?/i);
+      errMessage.match(/(\d+)\s+usable training observations?/i) ||
+      errMessage.match(/(?:dataset\s+has\s+only|has\s+only)\s+(\d+)\s+observations?/i) ||
+      errMessage.match(/(\d+)\s+observations?;\s*minimum/i);
     if (trainMatch) {
       trainObs = parseInt(trainMatch[1], 10);
     }
   }
 
+  // Detect explicit zero observations or unparseable timestamps
+  const hasExplicitZero =
+    (context && typeof context === 'object' && (context.training_observations === 0 || context.training_rows === 0 || context.trainingObservations === 0 || context.trainingRows === 0)) ||
+    trainObs === 0 ||
+    /(?:has only 0 observations|dataset has only 0|0 valid observations|zero valid observations|zero observations|contains zero numeric values|no parseable (?:date|time)|timestamps? could not be parsed)/i.test(errMessage);
+
   // Priority 5: canonical split calculation only as a fallback (70% chronological split)
   // NEVER use filtered_rows or total_records directly as training observations!
-  if (trainObs == null) {
+  // NEVER compute estimated observations when backend explicitly reported zero valid observations or unparseable timestamps!
+  if (trainObs == null && !hasExplicitZero) {
     let totalRecords = null;
     if (context && typeof context === 'object') {
       if (typeof context.filtered_rows === 'number') {
@@ -132,6 +147,11 @@ export function parseApplicabilityDetails(errMessage, context = null) {
     if (totalRecords != null && totalRecords > 0) {
       trainObs = Math.floor(totalRecords * 0.70);
     }
+  }
+
+  // If explicit zero was reported but trainObs was not extracted, set trainObs to 0
+  if (hasExplicitZero && trainObs == null) {
+    trainObs = 0;
   }
 
   // Fallback pattern matching on sequence lookback history if still null
@@ -165,6 +185,16 @@ export function parseApplicabilityDetails(errMessage, context = null) {
   if (splitMatch) {
     criterion = `Available data has only ${splitMatch[1]} unique timestamp(s); minimum ${splitMatch[2]} required for chronological splitting.`;
     exactCriterion = `Selected scope has only ${splitMatch[1]} unique timestamp(s); minimum ${splitMatch[2]} required for chronological splitting.`;
+  } else if (/(?:no parseable (?:date|time)|timestamps? could not be parsed)/i.test(errMessage)) {
+    criterion = 'Dataset date/time column could not be parsed or contains no valid timestamps.';
+    exactCriterion = criterion;
+  } else if (hasExplicitZero && trainObs === 0) {
+    const reasonMatch = errMessage.match(/Reason:\s*([^.]+)/i);
+    const specificReason = reasonMatch ? ` (${reasonMatch[1].trim()})` : '';
+    criterion = `0 usable training observations available; minimum model requirements are not met.${specificReason}`;
+    exactCriterion = minRequired !== null
+      ? `0 usable training observations available; minimum ${minRequired} required.${specificReason}`
+      : criterion;
   } else if (isAutoSelect) {
     if (trainObs !== null) {
       criterion = `${trainObs} usable training observations available; minimum model requirements are not met.`;

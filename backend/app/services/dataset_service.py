@@ -7,7 +7,10 @@ import logging
 import os
 import uuid
 import zipfile
+import copy
 from pathlib import Path
+from collections import OrderedDict
+import threading
 
 import pandas as pd
 from flask import current_app
@@ -24,6 +27,40 @@ from .client_error_sanitize import sanitize_client_error_message
 
 log = logging.getLogger(__name__)
 
+_DATASET_CACHE_LOCK = threading.RLock()
+_DATASET_MEMORY_CACHE: OrderedDict[tuple, pd.DataFrame] = OrderedDict()
+_GEOGRAPHY_CACHE: OrderedDict[tuple, dict] = OrderedDict()
+_PROFILE_CACHE: OrderedDict[tuple, dict] = OrderedDict()
+_MAX_DATASET_CACHE = 8
+_MAX_GEOGRAPHY_CACHE = 32
+_MAX_PROFILE_CACHE = 16
+
+
+def clear_dataset_profile_cache(dataset_id: str | None = None) -> None:
+    """Clear cached dataset profiles globally or for a specific dataset_id."""
+    with _DATASET_CACHE_LOCK:
+        if dataset_id is None:
+            _PROFILE_CACHE.clear()
+        else:
+            to_del = [k for k in _PROFILE_CACHE if k[0] == dataset_id]
+            for k in to_del:
+                _PROFILE_CACHE.pop(k, None)
+
+
+def clear_dataset_memory_cache(dataset_id: str | None = None) -> None:
+    """Clear memory caches for datasets, geography, and profiles."""
+    with _DATASET_CACHE_LOCK:
+        if dataset_id is None:
+            _DATASET_MEMORY_CACHE.clear()
+            _GEOGRAPHY_CACHE.clear()
+            _PROFILE_CACHE.clear()
+        else:
+            to_del_geo = [k for k in _GEOGRAPHY_CACHE if k[0] == dataset_id]
+            for k in to_del_geo:
+                _GEOGRAPHY_CACHE.pop(k, None)
+            to_del_prof = [k for k in _PROFILE_CACHE if k[0] == dataset_id]
+            for k in to_del_prof:
+                _PROFILE_CACHE.pop(k, None)
 
 ALLOWED_EXTENSIONS = {"csv", "xlsx", "parquet"}
 ALLOWED_MIMETYPES = {
@@ -147,14 +184,66 @@ def _extension(filename: str) -> str:
     return Path(filename).suffix.lower().lstrip(".")
 
 
+def _try_write_companion_parquet(df: pd.DataFrame, companion_path: Path) -> None:
+    """Best-effort writing of an optimized Parquet companion file for fast subsequent reads."""
+    try:
+        clean_df = df.copy()
+        for c in clean_df.select_dtypes(include="object").columns:
+            clean_df[c] = clean_df[c].astype(str)
+        tmp_p = companion_path.with_suffix(f".tmp_{uuid.uuid4().hex}.parquet")
+        clean_df.to_parquet(tmp_p, index=False)
+        os.replace(tmp_p, companion_path)
+    except Exception as exc:
+        log.debug("Companion parquet write skipped: %s", exc)
+
+
 def _read_dataset(path: Path, extension: str, *, preview_rows: int | None = None) -> pd.DataFrame:
     try:
+        resolved_path = path.resolve()
+        mtime = resolved_path.stat().st_mtime if resolved_path.exists() else 0
+
+        # 1. Check in-memory LRU cache
+        cache_key = (str(resolved_path), mtime, preview_rows)
+        with _DATASET_CACHE_LOCK:
+            if cache_key in _DATASET_MEMORY_CACHE:
+                _DATASET_MEMORY_CACHE.move_to_end(cache_key)
+                return _DATASET_MEMORY_CACHE[cache_key].copy()
+
+        # 2. Check binary companion Parquet cache for Excel or CSV
+        companion = resolved_path.with_suffix(".fastcache.parquet")
+        if extension in ("xlsx", "xls", "csv") and companion.is_file():
+            try:
+                if companion.stat().st_mtime >= mtime:
+                    df = pd.read_parquet(companion)
+                    res = df.head(preview_rows) if preview_rows else df
+                    with _DATASET_CACHE_LOCK:
+                        _DATASET_MEMORY_CACHE[cache_key] = res
+                        if len(_DATASET_MEMORY_CACHE) > _MAX_DATASET_CACHE:
+                            _DATASET_MEMORY_CACHE.popitem(last=False)
+                    return res.copy()
+            except Exception as comp_err:
+                log.debug("Companion parquet read fallback: %s", comp_err)
+
+        # 3. Fallback to direct reading
         if extension == "csv":
-            return pd.read_csv(path, nrows=preview_rows)
+            df = pd.read_csv(resolved_path, nrows=preview_rows)
         elif extension == "parquet":
-            df = pd.read_parquet(path)
-            return df.head(preview_rows) if preview_rows else df
-        return pd.read_excel(path, nrows=preview_rows)
+            df = pd.read_parquet(resolved_path)
+            if preview_rows:
+                df = df.head(preview_rows)
+        else:
+            df = pd.read_excel(resolved_path, nrows=preview_rows)
+
+        # 4. If full dataset was read, write companion Parquet and store in memory
+        if preview_rows is None and extension in ("xlsx", "xls", "csv"):
+            _try_write_companion_parquet(df, companion)
+
+        with _DATASET_CACHE_LOCK:
+            _DATASET_MEMORY_CACHE[cache_key] = df
+            if len(_DATASET_MEMORY_CACHE) > _MAX_DATASET_CACHE:
+                _DATASET_MEMORY_CACHE.popitem(last=False)
+
+        return df.copy()
     except (OSError, ValueError, UnicodeDecodeError, zipfile.BadZipFile, pd.errors.ParserError, pd.errors.EmptyDataError) as exc:
         raise DatasetError("Dataset file is empty or could not be read", 400) from exc
 
@@ -228,6 +317,15 @@ def upload_dataset(file: FileStorage | None, *, domain: str | None, user_id: str
         )
         db.session.add(dataset)
         db.session.commit()
+
+        # Pre-warm in-memory dataset cache for instantaneous initial loading
+        resolved_path = stored_path.resolve()
+        cache_key = (str(resolved_path), resolved_path.stat().st_mtime, None)
+        with _DATASET_CACHE_LOCK:
+            _DATASET_MEMORY_CACHE[cache_key] = frame
+            if len(_DATASET_MEMORY_CACHE) > _MAX_DATASET_CACHE:
+                _DATASET_MEMORY_CACHE.popitem(last=False)
+
         return dataset
     except DatasetError:
         db.session.rollback()
@@ -256,6 +354,7 @@ DEMO_DATASETS = [
         "filename": "Retail Sales Demo",
         "domain": "retail",
         "row_count": 1000,
+        "content_hash": "demo_retail_hash",
         "status": "processed",
         "created_at": "2026-01-01T00:00:00Z",
         "features_ready": True,
@@ -267,6 +366,7 @@ DEMO_DATASETS = [
         "filename": "Electricity Load Demo",
         "domain": "electricity",
         "row_count": 2160,
+        "content_hash": "demo_electricity_hash",
         "status": "processed",
         "created_at": "2026-01-01T00:00:00Z",
         "features_ready": True,
@@ -312,7 +412,7 @@ def owned_dataset(dataset_id: str, user_id: str | None = None) -> Dataset | dict
                 return dict(demo)
     try:
         stmt = db.select(Dataset).where(Dataset.dataset_id == dataset_id)
-        if user_id and user_id != "demo_user":
+        if user_id:
             stmt = stmt.where(Dataset.user_id == user_id)
         dataset = db.session.scalar(stmt)
     except SQLAlchemyError as exc:
@@ -399,6 +499,18 @@ def delete_dataset(dataset: Dataset) -> None:
     if _is_managed_upload(raw_path):
         try:
             raw_path.unlink(missing_ok=True)
+            companion = raw_path.with_suffix(".fastcache.parquet")
+            companion.unlink(missing_ok=True)
+            with _DATASET_CACHE_LOCK:
+                keys_to_del = [k for k in _DATASET_MEMORY_CACHE if str(raw_path) in str(k[0])]
+                for k in keys_to_del:
+                    _DATASET_MEMORY_CACHE.pop(k, None)
+                geo_keys_to_del = [k for k in _GEOGRAPHY_CACHE if k[0] == dataset.dataset_id]
+                for k in geo_keys_to_del:
+                    _GEOGRAPHY_CACHE.pop(k, None)
+                prof_keys_to_del = [k for k in _PROFILE_CACHE if k[0] == dataset.dataset_id]
+                for k in prof_keys_to_del:
+                    _PROFILE_CACHE.pop(k, None)
         except OSError as exc:
             # The record is already gone; surface a recoverable storage error.
             raise DatasetError("Dataset metadata was deleted but its file could not be removed", 500) from exc
@@ -426,8 +538,22 @@ def delete_dataset(dataset: Dataset) -> None:
         if path.is_dir():
             shutil.rmtree(path, ignore_errors=True)
 
+    # Evict any cached feature pointers for this dataset in ml_service
+    try:
+        from .ml_service import clear_resolved_features_cache
+        clear_resolved_features_cache(dataset.dataset_id)
+    except Exception as _c_exc:
+        log.debug("Feature cache clear on dataset delete: %s", _c_exc)
 
-def _schema_issues(frame: pd.DataFrame, domain: str, strict_mode: bool) -> tuple[list[dict], dict[str, Any]]:
+
+def _schema_issues(
+    frame: pd.DataFrame,
+    domain: str,
+    strict_mode: bool,
+    *,
+    explicit_target: str | None = None,
+    explicit_time_col: str | None = None,
+) -> tuple[list[dict], dict[str, Any]]:
     from ml_engine.preprocessing.feature_discovery import discover_features_and_resolve_schema
 
     issues: list[dict] = []
@@ -436,7 +562,12 @@ def _schema_issues(frame: pd.DataFrame, domain: str, strict_mode: bool) -> tuple
             issues.append({"type": "empty_dataset", "message": "Dataset contains 0 rows."})
         return issues, {}
 
-    schema_res = discover_features_and_resolve_schema(frame, domain=domain)
+    schema_res = discover_features_and_resolve_schema(
+        frame,
+        domain=domain,
+        explicit_target=explicit_target,
+        explicit_time_col=explicit_time_col,
+    )
 
     missing = []
     if not schema_res.time_column:
@@ -456,15 +587,33 @@ def _schema_issues(frame: pd.DataFrame, domain: str, strict_mode: bool) -> tuple
         "target_column": schema_res.target_column,
         "canonical_target": schema_res.canonical_target,
         "target_candidates": [c["name"] for c in schema_res.target_candidates],
+        "target_candidate_details": schema_res.target_candidates,
+        "time_candidates": schema_res.time_candidates,
+        "temporal_frequency": schema_res.temporal_frequency,
+        "unique_timestamps": schema_res.unique_timestamps,
+        "duplicate_timestamps": schema_res.duplicate_timestamps,
         "is_ambiguous_target": schema_res.is_ambiguous_target,
         "ambiguous_targets": schema_res.ambiguous_targets,
         "column_roles": schema_res.column_roles,
+        "predictors": list(schema_res.numeric_columns) + list(schema_res.categorical_columns),
+        "numeric_columns": schema_res.numeric_columns,
+        "categorical_columns": schema_res.categorical_columns,
+        "geographic_columns": schema_res.geographic_columns,
+        "excluded_columns": schema_res.excluded_columns,
+        "excluded_reasons": schema_res.excluded_reasons,
+        "unit": schema_res.unit,
+        "unit_label": schema_res.unit_label,
+        "unit_source": schema_res.unit_source,
         "is_multiseries": getattr(schema_res, "is_multiseries", False),
         "dataset_format": getattr(schema_res, "dataset_format", "tabular_single"),
         "detected_geographic_series": getattr(schema_res, "detected_geographic_series", []),
         "geographic_level": getattr(schema_res, "geographic_level", None),
         "parent_level": getattr(schema_res, "parent_level", None),
         "aggregation_coverage": getattr(schema_res, "aggregation_coverage", {}),
+        "allow_aggregate": getattr(schema_res, "allow_aggregate", False),
+        "aggregation_disabled_reason": getattr(schema_res, "aggregation_disabled_reason", ""),
+        "validation_warnings": schema_res.validation_warnings,
+        "explanation": schema_res.explanation,
     }
 
     return issues, schema_metadata
@@ -491,7 +640,13 @@ def validate_dataset(dataset: Dataset, payload: object) -> tuple[DatasetValidati
             frame = _read_dataset(path, _extension(dataset.filename))
             missing_summary = {str(column): int(count) for column, count in frame.isna().sum().items()}
             duplicate_rows = int(frame.duplicated().sum())
-            issues, schema_meta = _schema_issues(frame, dataset.domain, strict_mode)
+            issues, schema_meta = _schema_issues(
+                frame,
+                dataset.domain,
+                strict_mode,
+                explicit_target=body.get("target"),
+                explicit_time_col=body.get("time_column") or body.get("timeColumn"),
+            )
     except DatasetError as exc:
         issues = [{"type": "unreadable_file", "message": exc.message}]
         missing_summary = {}
@@ -571,7 +726,18 @@ def list_item(dataset: Dataset) -> dict:
 def profile_dataset_service(dataset: Dataset | dict, domain: str | None = None, requested_target: str | None = None) -> dict:
     from ml_engine.preprocessing.intelligence import profile_dataset
 
-    if isinstance(dataset, dict):
+    is_dict = isinstance(dataset, dict)
+    ds_id = dataset["dataset_id"] if is_dict else dataset.dataset_id
+    ds_hash = dataset.get("content_hash") if is_dict else getattr(dataset, "content_hash", None)
+    effective_domain = domain or (dataset.get("domain", "retail") if is_dict else dataset.domain)
+
+    cache_key = (ds_id, ds_hash, effective_domain, requested_target)
+    with _DATASET_CACHE_LOCK:
+        if cache_key in _PROFILE_CACHE:
+            _PROFILE_CACHE.move_to_end(cache_key)
+            return copy.deepcopy(_PROFILE_CACHE[cache_key])
+
+    if is_dict:
         demo_domain = domain or dataset.get("domain", "retail")
         features_dir_rel = dataset.get("features_dir")
         if not features_dir_rel:
@@ -585,15 +751,72 @@ def profile_dataset_service(dataset: Dataset | dict, domain: str | None = None, 
         profile["dataset_id"] = dataset["dataset_id"]
         profile["filename"] = dataset["filename"]
         profile["is_demo"] = True
+        with _DATASET_CACHE_LOCK:
+            _PROFILE_CACHE[cache_key] = copy.deepcopy(profile)
+            if len(_PROFILE_CACHE) > _MAX_PROFILE_CACHE:
+                _PROFILE_CACHE.popitem(last=False)
         return profile
 
-    effective_domain = domain or dataset.domain
     path = managed_upload_path(dataset)
     frame = _read_dataset(path, _extension(dataset.filename))
     profile = profile_dataset(frame, domain=effective_domain, requested_target=requested_target)
     profile["dataset_id"] = dataset.dataset_id
     profile["filename"] = dataset.filename
     profile["is_demo"] = False
+
+    # Phase 3: Evaluate whether a compatible, validated preprocessing artifact exists for reuse
+    if hasattr(dataset, "preprocessing_runs") and dataset.preprocessing_runs:
+        ds_domain = (getattr(dataset, "domain", None) or "").strip().lower()
+        if ds_domain == (effective_domain or "").strip().lower():
+            latest_prep = None
+            prep_meta = None
+            for p_run in reversed(dataset.preprocessing_runs):
+                if not getattr(p_run, "lags_generated_json", None):
+                    continue
+                try:
+                    meta = json.loads(p_run.lags_generated_json)
+                    if meta.get("features_ready") is True and meta.get("features_dir"):
+                        latest_prep = p_run
+                        prep_meta = meta
+                        break
+                except Exception:
+                    continue
+
+            if latest_prep and prep_meta:
+                if getattr(latest_prep, "dataset_id", None) == dataset.dataset_id:
+                    expected_hash = getattr(dataset, "content_hash", None)
+                    hash_matches = bool(expected_hash and path.exists())
+
+                    if hash_matches:
+                        features_dir_raw = prep_meta.get("features_dir")
+                        if features_dir_raw:
+                            art_path = Path(features_dir_raw)
+                            if not art_path.is_absolute():
+                                project_root = Path(__file__).resolve().parents[3]
+                                art_path = (project_root / art_path).resolve()
+                            train_p = art_path / "train.parquet"
+                            val_p = art_path / "validation.parquet"
+                            test_p = art_path / "test.parquet"
+                            if train_p.exists() and val_p.exists() and test_p.exists():
+                                try:
+                                    train_obs = len(pd.read_parquet(train_p))
+                                    val_obs = len(pd.read_parquet(val_p))
+                                    test_obs = len(pd.read_parquet(test_p))
+                                    profile["features_ready"] = True
+                                    profile["features_dir"] = features_dir_raw
+                                    profile["artifact_reused"] = True
+                                    profile["training_observations"] = train_obs
+                                    profile["validation_observations"] = val_obs
+                                    profile["test_observations"] = test_obs
+                                    profile["usable_training_observations"] = train_obs
+                                except Exception:
+                                    pass
+
+    with _DATASET_CACHE_LOCK:
+        _PROFILE_CACHE[cache_key] = copy.deepcopy(profile)
+        if len(_PROFILE_CACHE) > _MAX_PROFILE_CACHE:
+            _PROFILE_CACHE.popitem(last=False)
+
     return profile
 
 
@@ -602,6 +825,16 @@ def get_dataset_geography_service(dataset: Dataset | dict | str, geo_filters: di
 
     if isinstance(dataset, str):
         dataset = owned_dataset(dataset)
+
+    ds_id = dataset.get("dataset_id") if isinstance(dataset, dict) else dataset.dataset_id
+    ds_hash = dataset.get("content_hash") if isinstance(dataset, dict) else getattr(dataset, "content_hash", None)
+    clean_filters = {str(k): str(v) for k, v in (geo_filters or {}).items() if str(v).strip()}
+    geo_key = (ds_id, ds_hash, tuple(sorted(clean_filters.items())))
+
+    with _DATASET_CACHE_LOCK:
+        if geo_key in _GEOGRAPHY_CACHE:
+            _GEOGRAPHY_CACHE.move_to_end(geo_key)
+            return dict(_GEOGRAPHY_CACHE[geo_key])
 
     if isinstance(dataset, dict):
         features_dir_rel = dataset.get("features_dir")
@@ -615,11 +848,16 @@ def get_dataset_geography_service(dataset: Dataset | dict | str, geo_filters: di
         geo_meta = get_geographic_hierarchy(frame, geo_filters)
         geo_meta["dataset_id"] = dataset["dataset_id"]
         geo_meta["filename"] = dataset["filename"]
-        return geo_meta
+    else:
+        path = managed_upload_path(dataset)
+        frame = _read_dataset(path, _extension(dataset.filename))
+        geo_meta = get_geographic_hierarchy(frame, geo_filters)
+        geo_meta["dataset_id"] = dataset.dataset_id
+        geo_meta["filename"] = dataset.filename
 
-    path = managed_upload_path(dataset)
-    frame = _read_dataset(path, _extension(dataset.filename))
-    geo_meta = get_geographic_hierarchy(frame, geo_filters)
-    geo_meta["dataset_id"] = dataset.dataset_id
-    geo_meta["filename"] = dataset.filename
+    with _DATASET_CACHE_LOCK:
+        _GEOGRAPHY_CACHE[geo_key] = dict(geo_meta)
+        if len(_GEOGRAPHY_CACHE) > _MAX_GEOGRAPHY_CACHE:
+            _GEOGRAPHY_CACHE.popitem(last=False)
+
     return geo_meta

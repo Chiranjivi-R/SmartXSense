@@ -18,9 +18,20 @@ def require_columns(frame: pd.DataFrame, columns: set[str]) -> None:
 
 def clean_timestamp_and_target(frame: pd.DataFrame, target: str) -> tuple[pd.DataFrame, int]:
     """Drop rows with unusable timestamp/target values and sort chronologically."""
-    result = frame.copy()
-    result["timestamp"] = pd.to_datetime(result["timestamp"], errors="coerce", utc=True)
-    result[target] = pd.to_numeric(result[target], errors="coerce")
+    from .feature_discovery import fast_to_datetime, to_numeric_clean
+    from .schema import deduplicate_columns
+
+    result, _ = deduplicate_columns(frame.copy())
+    parsed_ts = fast_to_datetime(result["timestamp"], errors="coerce")
+    if pd.api.types.is_datetime64_any_dtype(parsed_ts):
+        if getattr(parsed_ts.dt, "tz", None) is None:
+            result["timestamp"] = parsed_ts.dt.tz_localize("UTC")
+        else:
+            result["timestamp"] = parsed_ts.dt.tz_convert("UTC")
+    else:
+        result["timestamp"] = pd.to_datetime(parsed_ts, errors="coerce", utc=True)
+
+    result[target] = to_numeric_clean(result[target])
     before = len(result)
     result = result.dropna(subset=["timestamp", target])
     result = result.drop_duplicates().sort_values("timestamp", kind="stable").reset_index(drop=True)

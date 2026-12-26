@@ -135,11 +135,24 @@ def preprocess_dataset(dataset: Dataset, payload: object) -> tuple[DatasetPrepro
                     "schema": [schema_res.explanation],
                     "ambiguous_targets": schema_res.ambiguous_targets,
                     "target_candidates": schema_res.target_candidates,
+                    "time_column": schema_res.time_column,
+                    "predictors": list(schema_res.numeric_columns) + list(schema_res.categorical_columns),
                     "requires_target_selection": True,
+                    "actionable_hint": "Select the target column you want to forecast from the candidates below and confirm.",
                 },
             )
 
+        raw_body = payload if isinstance(payload, dict) else {}
+        req_location = str(raw_body.get("location")).strip() if raw_body.get("location") else None
+        req_predictors = raw_body.get("predictors") or raw_body.get("selected_predictors")
+
         if getattr(schema_res, "is_multiseries", False):
+            if req_location and req_location in getattr(schema_res, "detected_geographic_series", []):
+                schema_res.target_column = req_location
+            adapted_frame = schema_res.adapt_frame(frame)
+            eff_target = schema_res.canonical_target
+            eff_time = "timestamp"
+        elif getattr(schema_res, "synthetic_time_parts", []):
             adapted_frame = schema_res.adapt_frame(frame)
             eff_target = schema_res.canonical_target
             eff_time = "timestamp"
@@ -148,6 +161,10 @@ def preprocess_dataset(dataset: Dataset, payload: object) -> tuple[DatasetPrepro
             eff_target = schema_res.target_column
             eff_time = schema_res.time_column
 
+        original_rows = int(len(frame))
+        original_columns = int(len(frame.columns))
+        raw_missing_cells = int(frame.isna().sum().sum())
+
         processed, features, _removed_rows = preprocess_frame(
             adapted_frame,
             dataset.domain,
@@ -155,8 +172,18 @@ def preprocess_dataset(dataset: Dataset, payload: object) -> tuple[DatasetPrepro
             target=eff_target,
             time_column=eff_time,
         )
-        # Region travels with the existing feature artifact.  It is a declared
-        # dataset attribute, not inferred from the source or silently assumed.
+        if req_predictors and isinstance(req_predictors, list) and not getattr(schema_res, "is_multiseries", False):
+            from ml_engine.preprocessing.schema import normalise_column_name
+            allowed_norms = {normalise_column_name(p) for p in req_predictors if str(p).strip()}
+            keep_cols = [
+                c for c in processed.columns
+                if c in {"timestamp", schema_res.canonical_target, "calendar_region"}
+                or c in features
+                or c in allowed_norms
+            ]
+            if keep_cols:
+                processed = processed[keep_cols]
+
         processed["calendar_region"] = options["dataset_region"]
         output_dir.mkdir(parents=True, exist_ok=True)
         processed.to_parquet(output_path, index=False)
@@ -202,6 +229,57 @@ def preprocess_dataset(dataset: Dataset, payload: object) -> tuple[DatasetPrepro
             )
             features_dir_path = Path(materialized["features_dir"])
             relative_features = _safe_relative_path(features_dir_path)
+            det_freq = (materialized.get("report") or {}).get("detected_frequency") or getattr(schema_res, "temporal_frequency", None)
+            active_predictors = [
+                c for c in processed.columns
+                if c not in {"timestamp", schema_res.canonical_target, "calendar_region"}
+                and c not in set(features)
+            ]
+            geo_info = {
+                "has_geography": bool(getattr(schema_res, "is_multiseries", False) or getattr(schema_res, "geographic_columns", [])),
+                "dataset_format": getattr(schema_res, "dataset_format", "tabular_single"),
+                "geographic_level": getattr(schema_res, "geographic_level", None),
+                "detected_geographic_series": list(getattr(schema_res, "detected_geographic_series", [])),
+                "geographic_columns": list(getattr(schema_res, "geographic_columns", [])),
+                "parent_totals": list(getattr(schema_res, "detected_parent_totals", [])),
+                "allow_aggregate": bool(getattr(schema_res, "allow_aggregate", False)),
+                "aggregation_disabled_reason": str(getattr(schema_res, "aggregation_disabled_reason", "")),
+                "coverage_meta": dict(getattr(schema_res, "aggregation_coverage", {})),
+                "selected_location": req_location or "All Geographies",
+            }
+            dup_handled = int(schema_res.duplicate_timestamps)
+            removed_reason = (
+                f"Removed or consolidated {_removed_rows} invalid, blank/footer, or duplicate timestamp rows."
+                if _removed_rows > 0
+                else "No rows removed; all observations had valid timestamps and numeric targets."
+            )
+            preprocessing_summary = {
+                "original_rows": original_rows,
+                "original_columns": original_columns,
+                "dataset_format": getattr(schema_res, "dataset_format", "tabular_single"),
+                "is_multiseries": bool(getattr(schema_res, "is_multiseries", False)),
+                "detected_timestamp": schema_res.time_column,
+                "detected_frequency": det_freq,
+                "detected_target": schema_res.target_column,
+                "canonical_target": schema_res.canonical_target,
+                "unit": getattr(schema_res, "unit", "Unspecified in source"),
+                "unit_label": getattr(schema_res, "unit_label", ""),
+                "unit_source": getattr(schema_res, "unit_source", "unspecified"),
+                "selected_predictors": active_predictors,
+                "original_predictors": list(schema_res.numeric_columns) + list(schema_res.categorical_columns),
+                "excluded_columns": list(schema_res.excluded_columns),
+                "excluded_reasons": dict(schema_res.excluded_reasons),
+                "missing_values_handled": raw_missing_cells,
+                "duplicate_records_handled": dup_handled,
+                "rows_removed": int(_removed_rows),
+                "rows_removed_reason": removed_reason,
+                "final_observations": int(len(processed)),
+                "train_rows": materialized["train_rows"],
+                "validation_rows": materialized["validation_rows"],
+                "test_rows": materialized["test_rows"],
+                "geographic_info": geo_info,
+                "validation_warnings": list(schema_res.validation_warnings),
+            }
             features_payload = {
                 "features_ready": True,
                 "feature_names": materialized["feature_names"],
@@ -215,6 +293,17 @@ def preprocess_dataset(dataset: Dataset, payload: object) -> tuple[DatasetPrepro
                 "canonical_target": schema_res.canonical_target,
                 "time_column": schema_res.time_column,
                 "column_mapping": schema_res.canonical_mapping,
+                "detected_frequency": det_freq,
+                "unit": getattr(schema_res, "unit", "Unspecified in source"),
+                "unit_label": getattr(schema_res, "unit_label", ""),
+                "unit_source": getattr(schema_res, "unit_source", "unspecified"),
+                "is_multiseries": bool(getattr(schema_res, "is_multiseries", False)),
+                "dataset_format": getattr(schema_res, "dataset_format", "tabular_single"),
+                "selected_predictors": active_predictors,
+                "excluded_columns": list(schema_res.excluded_columns),
+                "excluded_reasons": dict(schema_res.excluded_reasons),
+                "geographic_info": geo_info,
+                "preprocessing_summary": preprocessing_summary,
             }
             lineage = {
                 "lags": list(materialized["feature_names"]),
@@ -225,6 +314,18 @@ def preprocess_dataset(dataset: Dataset, payload: object) -> tuple[DatasetPrepro
                 "canonical_target": schema_res.canonical_target,
                 "time_column": schema_res.time_column,
                 "column_mapping": schema_res.canonical_mapping,
+                "detected_frequency": det_freq,
+                "location": req_location or "All Geographies",
+                "selected_predictors": active_predictors,
+                "unit": getattr(schema_res, "unit", "Unspecified in source"),
+                "unit_label": getattr(schema_res, "unit_label", ""),
+                "unit_source": getattr(schema_res, "unit_source", "unspecified"),
+                "is_multiseries": bool(getattr(schema_res, "is_multiseries", False)),
+                "dataset_format": getattr(schema_res, "dataset_format", "tabular_single"),
+                "allow_aggregate": bool(getattr(schema_res, "allow_aggregate", False)),
+                "aggregation_disabled_reason": str(getattr(schema_res, "aggregation_disabled_reason", "")),
+                "coverage_meta": dict(getattr(schema_res, "aggregation_coverage", {})),
+                "preprocessing_summary": preprocessing_summary,
             }
         except (FeatureEngineeringError, TimeSeriesSplitError, ValueError, OSError) as exc:
             if features_dir_path is not None and _is_managed_features(features_dir_path):
