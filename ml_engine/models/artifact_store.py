@@ -805,6 +805,85 @@ def try_load_benchmark_cache(
         return None
 
 
+def find_best_multi_model_benchmark(
+    *,
+    domain: str,
+    features_id: str | None = None,
+    dataset_fingerprint: str | None = None,
+    artifacts_root: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Find the richest valid cached multi-model benchmark (>= 2 ranked models) for a dataset slice."""
+    try:
+        dom = _safe_segment(domain)
+        if not features_id and not dataset_fingerprint:
+            return None
+        root = Path(artifacts_root).resolve() if artifacts_root is not None else default_artifacts_root()
+        bench_dir = root / dom / "benchmarks"
+        if not bench_dir.is_dir():
+            return None
+
+        # Treat dataset_fingerprint as a content hash only when it is distinct from features_id
+        strict_fp = (
+            str(dataset_fingerprint).strip()
+            if dataset_fingerprint and str(dataset_fingerprint).strip() != str(features_id or "").strip()
+            else None
+        )
+        fid = str(features_id).strip() if features_id else None
+
+        best: dict[str, Any] | None = None
+        best_rank_key: tuple[int, str] = (-1, "")
+        for path in bench_dir.glob("benchmark_*.json"):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(data, dict):
+                continue
+            if int(data.get("benchmark_version", -1)) != BENCHMARK_CACHE_VERSION:
+                continue
+            if data.get("domain") != dom:
+                continue
+            ranking = data.get("ranking")
+            if not isinstance(ranking, list) or len(ranking) < 2:
+                continue
+
+            entry_fid = str(data.get("features_id") or "").strip()
+            entry_fp = str(data.get("dataset_fingerprint") or "").strip()
+
+            if fid and entry_fid != fid:
+                continue
+            if strict_fp and entry_fp != strict_fp:
+                continue
+            if not fid and strict_fp and entry_fp != strict_fp:
+                continue
+
+            rank_key = (len(ranking), str(data.get("cached_at") or ""))
+            if rank_key > best_rank_key:
+                best_rank_key = rank_key
+                best = data
+
+        if best is None:
+            return None
+        return {
+            "domain": dom,
+            "selection_metric": best.get("selection_metric", "rmse"),
+            "selection_split": best.get("selection_split", "validation"),
+            "candidate_models": best.get("candidate_models") or [r.get("model") for r in best["ranking"] if r.get("model")],
+            "ranking": best["ranking"],
+            "recommended_model": best.get("recommended_model") or best["ranking"][0].get("model"),
+            "adaptive_selection": best.get("adaptive_selection"),
+            "configurations": best.get("configurations") or {},
+            "failed_models": best.get("failed_models") or [],
+            "benchmark_execution": {
+                "reused": True,
+                "status": "Benchmark Reused",
+                "execution_time_ms": 0.0,
+            },
+        }
+    except Exception:
+        return None
+
+
 def save_benchmark_cache(
     *,
     domain: str,

@@ -451,6 +451,14 @@ export default function ForecastDashboard({
   };
 
   const handleSelectForWorkspace = async (datasetId, dsDomain) => {
+    const dsObj = datasetsList.find((d) => d.dataset_id === datasetId);
+    if (dsObj && !isDatasetAvailable(dsObj)) {
+      setForecastError(
+        dsObj.unavailable_reason
+          || `Dataset "${dsObj.filename || datasetId}" is unavailable (file missing or outside managed upload storage). Please re-upload this file.`,
+      );
+      return;
+    }
     if (dsDomain && dsDomain !== domain) {
       setDomain(dsDomain);
       if (typeof onDomainChange === 'function') {
@@ -546,6 +554,10 @@ export default function ForecastDashboard({
   const [compareLoading, setCompareLoading] = useState(false);
   const [compareData, setCompareData] = useState(null);
   const [compareError, setCompareError] = useState(null);
+  const autoCompareAttemptedKey = useRef(null);
+  const compareInFlightRef = useRef(false);
+
+  const isDatasetAvailable = (ds) => Boolean(ds && (ds.is_demo || ds.file_available !== false));
 
   const [autoSelectedModel, setAutoSelectedModel] = useState(null);
   const [autoSelectReason, setAutoSelectReason] = useState(null);
@@ -742,7 +754,7 @@ export default function ForecastDashboard({
   useEffect(() => {
     const init = async () => {
       const list = await loadDatasets(initialDomain);
-      const defaultDs = list[0];
+      const defaultDs = list.find(isDatasetAvailable) || list[0];
       if (defaultDs?.dataset_id) {
         await handleDatasetChange(defaultDs.dataset_id, initialDomain, 'auto_select');
       }
@@ -778,7 +790,7 @@ export default function ForecastDashboard({
     }
 
     const list = await loadDatasets(newDomain);
-    const defaultDs = list[0];
+    const defaultDs = list.find(isDatasetAvailable) || list[0];
     if (defaultDs?.dataset_id) {
       await handleDatasetChange(defaultDs.dataset_id, newDomain, 'auto_select');
     }
@@ -789,6 +801,22 @@ export default function ForecastDashboard({
     const targetDomain = newDomain || domain;
     const targetModel = modelOverride || 'auto_select';
     if (!selectedId) return;
+    autoCompareAttemptedKey.current = null;
+    const dsEntry = datasetsList.find((d) => d.dataset_id === selectedId);
+    if (dsEntry && !isDatasetAvailable(dsEntry)) {
+      domainRequestToken.current += 1;
+      setSelectedDatasetId(selectedId);
+      setForecastData(null);
+      setCompareData(null);
+      setExplainData(null);
+      setFutureData(null);
+      setForecastLoading(false);
+      setForecastError(
+        dsEntry.unavailable_reason
+          || `Dataset "${dsEntry.filename || selectedId}" is unavailable (file missing or outside managed upload storage). Please re-upload this file.`,
+      );
+      return;
+    }
     domainRequestToken.current += 1;
     const requestToken = domainRequestToken.current;
 
@@ -1207,9 +1235,22 @@ export default function ForecastDashboard({
   };
 
   // Model comparison runner
-  const handleCompareModels = async () => {
+  const handleCompareModels = async (force = false) => {
+    if (!force && compareInFlightRef.current) return;
+    const activeDs = datasetsList.find((d) => d.dataset_id === selectedDatasetId);
+    if (activeDs && !isDatasetAvailable(activeDs)) {
+      setCompareError(
+        activeDs.unavailable_reason
+          || `Dataset "${activeDs.filename || selectedDatasetId}" is unavailable. Please re-upload this file.`,
+      );
+      return;
+    }
+    if (force) {
+      autoCompareAttemptedKey.current = `${domain}::${selectedDatasetId || ''}::${selectedLocation || '__all__'}::${selectedTargetOverride || ''}`;
+    }
     handleTabSwitch('comparison');
     const requestToken = domainRequestToken.current;
+    compareInFlightRef.current = true;
     setCompareLoading(true);
     setCompareError(null);
     try {
@@ -1221,7 +1262,15 @@ export default function ForecastDashboard({
         geoFilters,
         featuresDir: getActiveFeaturesDir(),
       });
-      if (requestToken === domainRequestToken.current) setCompareData(res);
+      if (requestToken === domainRequestToken.current) {
+        setCompareData(res);
+        if (selectedDatasetId && datasetSessionCache.current[selectedDatasetId]) {
+          datasetSessionCache.current[selectedDatasetId] = {
+            ...datasetSessionCache.current[selectedDatasetId],
+            compareData: res,
+          };
+        }
+      }
     } catch (err) {
       console.error('Comparison error:', err);
       if (isApplicabilityNaError(err.message)) {
@@ -1230,9 +1279,39 @@ export default function ForecastDashboard({
         setCompareError(err.message || 'Model comparison request failed. Please verify backend service.');
       }
     } finally {
+      compareInFlightRef.current = false;
       setCompareLoading(false);
     }
   };
+
+  // Automatically fetch the full multi-model comparison when opening Model Comparison
+  // if only 0 or 1 candidate model is currently populated (e.g. after a single-model run).
+  useEffect(() => {
+    if (primaryTab !== 'workspace' || workspaceSubView !== 'comparison') return;
+    if (!selectedDatasetId || compareLoading || forecastLoading || compareInFlightRef.current) return;
+    const activeDs = datasetsList.find((d) => d.dataset_id === selectedDatasetId);
+    if (activeDs && !isDatasetAvailable(activeDs)) return;
+
+    const rankingCount = Array.isArray(compareData?.ranking) ? compareData.ranking.length : 0;
+    if (rankingCount >= 2) return;
+
+    const attemptKey = `${domain}::${selectedDatasetId}::${selectedLocation || '__all__'}::${selectedTargetOverride || ''}`;
+    if (autoCompareAttemptedKey.current === attemptKey) return;
+
+    autoCompareAttemptedKey.current = attemptKey;
+    handleCompareModels(false);
+  }, [
+    primaryTab,
+    workspaceSubView,
+    selectedDatasetId,
+    domain,
+    selectedLocation,
+    selectedTargetOverride,
+    compareData,
+    compareLoading,
+    forecastLoading,
+    datasetsList,
+  ]);
 
   // Explainability runner
   const fetchExplainability = async (
@@ -1797,9 +1876,10 @@ export default function ForecastDashboard({
                       : d.dataset_id.slice(0, 8);
                     suffix = `(Uploaded ${hashPrefix})`;
                   }
+                  const available = isDatasetAvailable(d);
                   return (
-                    <option key={d.dataset_id} value={d.dataset_id}>
-                      {d.filename || d.dataset_id} {suffix}
+                    <option key={d.dataset_id} value={d.dataset_id} disabled={!available}>
+                      {d.filename || d.dataset_id} {suffix}{available ? '' : ' — Unavailable (re-upload required)'}
                     </option>
                   );
                 })
@@ -2492,7 +2572,7 @@ export default function ForecastDashboard({
             </p>
           </div>
           <button
-            onClick={handleCompareModels}
+            onClick={() => handleCompareModels(true)}
             disabled={compareLoading}
             style={{
               background: COLORS.bg.dark,
@@ -3149,33 +3229,61 @@ export default function ForecastDashboard({
                     </tr>
                   ) : (
                     filteredRegistryDatasets.map((ds) => {
-                      const isCurrentActive = ds.dataset_id === selectedDatasetId;
+                      const available = isDatasetAvailable(ds);
+                      const isCurrentActive = available && ds.dataset_id === selectedDatasetId;
                       const isPreviewing = ds.dataset_id === (previewDatasetId || selectedDatasetId);
                       return (
                         <tr
                           key={ds.dataset_id || ds.filename}
                           style={{
                             borderBottom: `1px solid ${COLORS.bg.border}33`,
-                            background: isCurrentActive ? `${COLORS.primary}08` : 'transparent',
+                            background: !available
+                              ? `${COLORS.accent}08`
+                              : isCurrentActive
+                                ? `${COLORS.primary}08`
+                                : 'transparent',
+                            opacity: available ? 1 : 0.78,
                           }}
                         >
                           <td style={{ padding: '12px', fontWeight: 700, color: COLORS.text.primary }}>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                              <Database size={15} style={{ color: ds.is_demo ? THEME.text.muted : THEME.accent.primaryLight, flexShrink: 0 }} />
-                              <span>{ds.filename}</span>
-                              {isCurrentActive && (
-                                <span
-                                  style={{
-                                    fontSize: 10,
-                                    background: `${COLORS.primary}22`,
-                                    color: COLORS.primary,
-                                    border: `1px solid ${COLORS.primary}44`,
-                                    padding: '1px 6px',
-                                    borderRadius: 6,
-                                    fontWeight: 700,
-                                  }}
-                                >
-                                  ACTIVE
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                                <Database size={15} style={{ color: !available ? COLORS.accent : (ds.is_demo ? THEME.text.muted : THEME.accent.primaryLight), flexShrink: 0 }} />
+                                <span>{ds.filename}</span>
+                                {!available ? (
+                                  <span
+                                    title={ds.unavailable_reason || 'Dataset file is missing or outside managed upload storage.'}
+                                    style={{
+                                      fontSize: 10,
+                                      background: `${COLORS.accent}22`,
+                                      color: COLORS.accent,
+                                      border: `1px solid ${COLORS.accent}44`,
+                                      padding: '1px 6px',
+                                      borderRadius: 6,
+                                      fontWeight: 700,
+                                    }}
+                                  >
+                                    UNAVAILABLE
+                                  </span>
+                                ) : isCurrentActive && (
+                                  <span
+                                    style={{
+                                      fontSize: 10,
+                                      background: `${COLORS.primary}22`,
+                                      color: COLORS.primary,
+                                      border: `1px solid ${COLORS.primary}44`,
+                                      padding: '1px 6px',
+                                      borderRadius: 6,
+                                      fontWeight: 700,
+                                    }}
+                                  >
+                                    ACTIVE
+                                  </span>
+                                )}
+                              </div>
+                              {!available && (
+                                <span style={{ fontSize: 11, fontWeight: 500, color: COLORS.accent, paddingLeft: 23 }}>
+                                  File missing — please re-upload this dataset.
                                 </span>
                               )}
                             </div>
@@ -3229,32 +3337,36 @@ export default function ForecastDashboard({
                               <button
                                 type="button"
                                 onClick={() => handleSelectForWorkspace(ds.dataset_id, ds.domain)}
+                                disabled={!available}
+                                title={!available ? 'Dataset file is unavailable. Please re-upload this file.' : undefined}
                                 style={{
-                                  background: isCurrentActive ? THEME.semantic.successBg : THEME.accent.primary,
-                                  color: isCurrentActive ? COLORS.success : '#fff',
-                                  border: isCurrentActive ? `1px solid ${COLORS.success}44` : 'none',
+                                  background: !available ? COLORS.bg.dark : (isCurrentActive ? THEME.semantic.successBg : THEME.accent.primary),
+                                  color: !available ? COLORS.text.muted : (isCurrentActive ? COLORS.success : '#fff'),
+                                  border: !available ? `1px solid ${COLORS.bg.border}` : (isCurrentActive ? `1px solid ${COLORS.success}44` : 'none'),
                                   borderRadius: 8,
                                   padding: '6px 12px',
                                   fontSize: 12,
                                   fontWeight: 700,
-                                  cursor: 'pointer',
+                                  cursor: !available ? 'not-allowed' : 'pointer',
+                                  opacity: !available ? 0.6 : 1,
                                 }}
                               >
-                                {isCurrentActive ? 'Active in Workspace' : 'Open in Workspace'}
+                                {!available ? 'Unavailable' : (isCurrentActive ? 'Active in Workspace' : 'Open in Workspace')}
                               </button>
                               <button
                                 type="button"
                                 onClick={() => loadDatasetPreview(ds.dataset_id)}
-                                disabled={previewLoading && previewDatasetId === ds.dataset_id}
+                                disabled={!available || (previewLoading && previewDatasetId === ds.dataset_id)}
                                 style={{
                                   background: isPreviewing ? `${COLORS.primary}22` : COLORS.bg.dark,
                                   border: `1px solid ${isPreviewing ? COLORS.primary : COLORS.bg.border}`,
-                                  color: isPreviewing ? COLORS.primary : COLORS.text.secondary,
+                                  color: !available ? COLORS.text.muted : (isPreviewing ? COLORS.primary : COLORS.text.secondary),
                                   borderRadius: 8,
                                   padding: '6px 10px',
                                   fontSize: 12,
                                   fontWeight: 600,
-                                  cursor: 'pointer',
+                                  cursor: !available ? 'not-allowed' : 'pointer',
+                                  opacity: !available ? 0.6 : 1,
                                 }}
                               >
                                 {previewLoading && previewDatasetId === ds.dataset_id ? 'Loading...' : 'Preview'}

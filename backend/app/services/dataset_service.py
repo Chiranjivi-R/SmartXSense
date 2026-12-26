@@ -172,6 +172,15 @@ def _is_managed_processed(path: Path) -> bool:
         return False
 
 
+def _dataset_file_available(dataset: Dataset) -> bool:
+    """Return True only when the raw upload path exists inside managed storage."""
+    raw_path = getattr(dataset, "file_path", None)
+    if not raw_path:
+        return False
+    path = Path(raw_path)
+    return _is_managed_upload(path) and path.is_file()
+
+
 def managed_upload_path(dataset: Dataset) -> Path:
     """Return a raw upload path only when it remains inside managed storage."""
     path = Path(dataset.file_path)
@@ -289,17 +298,23 @@ def upload_dataset(file: FileStorage | None, *, domain: str | None, user_id: str
         file_bytes = stored_path.read_bytes()
         content_hash = hashlib.sha256(file_bytes).hexdigest()
 
-        # Deduplication check: return existing dataset record if exact content hash exists
-        existing = db.session.scalar(
-            db.select(Dataset).where(
-                Dataset.user_id == user_id,
-                Dataset.domain == normalized_domain,
-                Dataset.content_hash == content_hash,
+        # Deduplication check: reuse an existing record only when its backing file is still available
+        # inside managed upload storage; otherwise persist the new upload cleanly.
+        existing_matches = list(
+            db.session.scalars(
+                db.select(Dataset)
+                .where(
+                    Dataset.user_id == user_id,
+                    Dataset.domain == normalized_domain,
+                    Dataset.content_hash == content_hash,
+                )
+                .order_by(Dataset.created_at.desc())
             )
         )
-        if existing is not None:
-            stored_path.unlink(missing_ok=True)
-            return existing
+        for existing in existing_matches:
+            if _dataset_file_available(existing):
+                stored_path.unlink(missing_ok=True)
+                return existing
 
         frame = _read_dataset(stored_path, extension)
         if len(frame.columns) == 0:
@@ -356,6 +371,7 @@ DEMO_DATASETS = [
         "row_count": 1000,
         "content_hash": "demo_retail_hash",
         "status": "processed",
+        "file_available": True,
         "created_at": "2026-01-01T00:00:00Z",
         "features_ready": True,
         "features_dir": "ml_engine/data/features/retail/features_1c0c92ff-264e-4398-b83c-e0e082b956b4",
@@ -368,6 +384,7 @@ DEMO_DATASETS = [
         "row_count": 2160,
         "content_hash": "demo_electricity_hash",
         "status": "processed",
+        "file_available": True,
         "created_at": "2026-01-01T00:00:00Z",
         "features_ready": True,
         "features_dir": "ml_engine/data/features/electricity/features_23889e57-aa6d-4a50-930c-874f6a963a25",
@@ -434,6 +451,7 @@ def dataset_detail(dataset: Dataset | dict, preview_rows: int) -> dict:
             "row_count": dataset["row_count"],
             "column_count": 0,
             "status": dataset["status"],
+            "file_available": True,
             "features_ready": dataset.get("features_ready", True),
             "features_dir": dataset.get("features_dir"),
             "is_demo": True,
@@ -450,6 +468,7 @@ def dataset_detail(dataset: Dataset | dict, preview_rows: int) -> dict:
         "row_count": dataset.row_count,
         "column_count": dataset.column_count,
         "status": dataset.status,
+        "file_available": True,
         "columns": [str(column) for column in frame.columns],
         "preview": _safe_table_records(frame),
     }
@@ -710,17 +729,25 @@ def list_item(dataset: Dataset) -> dict:
                     features_ready = bool(lineage.get("features_ready", False))
             except json.JSONDecodeError:
                 pass
-    return {
+    available = _dataset_file_available(dataset)
+    item = {
         "dataset_id": dataset.dataset_id,
         "filename": dataset.filename,
         "domain": dataset.domain,
         "row_count": dataset.row_count,
         "content_hash": getattr(dataset, "content_hash", None),
-        "status": dataset.status,
+        "status": dataset.status if available else "unavailable",
+        "file_available": available,
         "created_at": _format_timestamp(dataset.created_at),
-        "features_ready": features_ready,
-        "features_dir": features_dir,
+        "features_ready": features_ready if available else False,
+        "features_dir": features_dir if available else None,
     }
+    if not available:
+        item["unavailable_reason"] = (
+            "Dataset file is unavailable (missing or outside managed upload storage). "
+            "Please re-upload this file."
+        )
+    return item
 
 
 def profile_dataset_service(dataset: Dataset | dict, domain: str | None = None, requested_target: str | None = None) -> dict:

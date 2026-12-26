@@ -51,6 +51,7 @@ from ml_engine.models.artifact_store import (
     compute_dataset_fingerprint,
     default_artifacts_root,
     derive_features_id,
+    find_best_multi_model_benchmark,
     is_persistence_supported,
     save_benchmark_cache,
     try_load_benchmark_cache,
@@ -516,6 +517,30 @@ def _resolve_features_frequency(features_dir: Path, domain: str) -> str | None:
             except Exception:
                 pass
     return "D" if domain == "retail" else None
+
+
+def _resolve_validation_benchmark(
+    *,
+    domain: str,
+    features_id: str | None,
+    dataset_fingerprint: str | None,
+    comp_res: dict[str, Any] | None = None,
+    artifacts_root: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Return a valid multi-model benchmark without fabricating a 1-model comparison."""
+    if isinstance(comp_res, dict) and len(comp_res.get("ranking") or []) >= 2:
+        return comp_res
+    existing = find_best_multi_model_benchmark(
+        domain=domain,
+        features_id=features_id,
+        dataset_fingerprint=dataset_fingerprint,
+        artifacts_root=artifacts_root,
+    )
+    if existing is not None:
+        return existing
+    if isinstance(comp_res, dict):
+        return comp_res
+    return None
 
 
 def _try_reuse_preprocessed_features(
@@ -1329,16 +1354,17 @@ def forecast_service(payload: dict[str, Any]) -> dict[str, Any]:
             res["unit"] = dataset_ctx["unit"]
             res["unit_source"] = dataset_ctx.get("unit_source", "unspecified")
             res["unit_label"] = dataset_ctx.get("unit_label", "")
-        if "comp_res" in locals() and isinstance(comp_res, dict):
-            res["validation_benchmark"] = comp_res
+        _resolved_bench = _resolve_validation_benchmark(
+            domain=domain,
+            features_id=dataset_ctx.get("features_id") or features_dir.name,
+            dataset_fingerprint=dataset_ctx.get("fingerprint") or compute_dataset_fingerprint(features_dir),
+            comp_res=locals().get("comp_res") if isinstance(locals().get("comp_res"), dict) else None,
+            artifacts_root=artifacts_root,
+        )
+        if _resolved_bench is not None:
+            res["validation_benchmark"] = _resolved_bench
         else:
-            res["validation_benchmark"] = {
-                "candidate_models": [model_name],
-                "ranking": [{"model": model_name, "validation_metrics": res.get("validation_metrics") or {}, "rank": 1}],
-                "recommended_model": model_name,
-                "selection_metric": "rmse",
-                "selection_split": "validation",
-            }
+            res.pop("validation_benchmark", None)
         res = _attach_llm_explanation(res, payload, dataset_ctx, selection_reason)
         res = _attach_history(
             res,
@@ -1920,16 +1946,17 @@ def future_forecast_service(payload: dict[str, Any]) -> dict[str, Any]:
             residual_ar=residual_ar,
             features_dir=features_dir,
         )
-        if "comp_res" in locals() and isinstance(comp_res, dict):
-            result["validation_benchmark"] = comp_res
+        _resolved_future_bench = _resolve_validation_benchmark(
+            domain=domain,
+            features_id=dataset_ctx.get("features_id") or features_dir.name,
+            dataset_fingerprint=dataset_fp,
+            comp_res=locals().get("comp_res") if isinstance(locals().get("comp_res"), dict) else None,
+            artifacts_root=artifacts_root,
+        )
+        if _resolved_future_bench is not None:
+            result["validation_benchmark"] = _resolved_future_bench
         else:
-            result["validation_benchmark"] = {
-                "candidate_models": [model_name],
-                "ranking": [{"model": model_name, "validation_metrics": result.get("validation_metrics") or {}, "rank": 1}],
-                "recommended_model": model_name,
-                "selection_metric": "rmse",
-                "selection_split": "validation",
-            }
+            result.pop("validation_benchmark", None)
         result = _attach_llm_explanation(result, payload, dataset_ctx, "Future Horizon Projection")
         result = _attach_history(
             result,
@@ -2733,8 +2760,47 @@ def get_latest_forecast_service(
             "message": "No valid cached forecast available for this dataset configuration.",
         }
 
-    forecast_data = cached.get("forecast", {})
+    forecast_data = dict(cached.get("forecast") or {})
     explanation_data = cached.get("explanation")
+    existing_vb = forecast_data.get("validation_benchmark")
+    if not isinstance(existing_vb, dict) or len(existing_vb.get("ranking") or []) < 2:
+        lookup_fid = cached.get("features_id")
+        lookup_fp = cached.get("dataset_fingerprint")
+        # Resolve exact dataset_fingerprint from features_dir when cache stored features_id as fingerprint.
+        if (not lookup_fp or lookup_fp == lookup_fid) and lookup_fid:
+            repo_root = Path(__file__).resolve().parents[3]
+            cand_dir = None
+            try:
+                from flask import current_app
+                features_root = Path(current_app.config["FEATURES_DATA_FOLDER"]).resolve()
+                p = (features_root / ds_domain / lookup_fid).resolve()
+                if p.is_dir():
+                    cand_dir = p
+            except Exception:
+                cand_dir = None
+            if cand_dir is None and isinstance(dataset, dict) and dataset.get("features_dir"):
+                p = Path(dataset["features_dir"])
+                if not p.is_absolute():
+                    p = (repo_root / p).resolve()
+                if p.name == lookup_fid and p.is_dir():
+                    cand_dir = p
+            if cand_dir is not None:
+                try:
+                    lookup_fp = compute_dataset_fingerprint(cand_dir)
+                except Exception:
+                    pass
+        resolved_vb = _resolve_validation_benchmark(
+            domain=ds_domain,
+            features_id=lookup_fid,
+            dataset_fingerprint=lookup_fp,
+            comp_res=None,
+            artifacts_root=artifacts_root,
+        )
+        if resolved_vb is not None:
+            forecast_data["validation_benchmark"] = resolved_vb
+        elif isinstance(existing_vb, dict):
+            # Never expose a synthetic 1-model fallback as a complete model comparison.
+            forecast_data.pop("validation_benchmark", None)
 
     return {
         "has_forecast": True,
