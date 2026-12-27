@@ -349,3 +349,135 @@ def test_llm_failure_does_not_break_forecasting(app):
         assert out["llm_explanation"]["status"] == "fallback"
 
 
+def test_call_ollama_api_uses_configurable_timeout_and_json_format():
+    """Verify hardcoded 5s timeout is gone and structured JSON format is sent when json_mode=True."""
+    from backend.app.services.llm_service import call_ollama_api
+
+    with patch("backend.app.services.llm_service._get_config_int") as mock_int, \
+         patch("requests.post") as mock_post:
+        mock_int.side_effect = lambda key, default, **kw: 25 if key == "OLLAMA_TIMEOUT_SECONDS" else 900
+        mock_post.return_value.status_code = 200
+        mock_post.return_value.json.return_value = {"message": {"content": '{"timestamp": {"column": "Txn_Date", "confidence": 0.92}}'}}
+
+        out = call_ollama_api("http://localhost:11434", "qwen3:8b", "sys", "user", json_mode=True)
+        assert out is not None
+        _, kwargs = mock_post.call_args
+        assert kwargs["timeout"] == 25
+        assert kwargs["json"]["format"] == "json"
+        assert kwargs["json"]["think"] is False
+        assert kwargs["json"]["options"]["num_predict"] == 900
+
+
+def test_groq_rate_limit_429_triggers_cooldown_and_ollama_fallback():
+    """Verify HTTP 429 on Groq activates cooldown and falls back cleanly to Ollama."""
+    from backend.app.services import llm_service
+
+    llm_service._GROQ_COOLDOWN_UNTIL = 0.0
+    llm_service._LLM_SCHEMA_CACHE.clear()
+    try:
+        with patch("backend.app.services.llm_service._get_config_var") as mock_cfg, \
+             patch("requests.post") as mock_post, \
+             patch("backend.app.services.llm_service.check_ollama_model_available", return_value=True):
+            def cfg_side_effect(key, default=None):
+                if key == "GROQ_API_KEY":
+                    return "gsk_test_mock_key_123"
+                return default
+            mock_cfg.side_effect = cfg_side_effect
+
+            rate_limit_resp = MagicMock(status_code=429, text="rate limited")
+            ollama_resp = MagicMock(status_code=200)
+            ollama_resp.json.return_value = {
+                "message": {"content": '{"timestamp": {"column": "Txn_Date", "confidence": 0.91}}'}
+            }
+            mock_post.side_effect = [rate_limit_resp, ollama_resp]
+
+            res = llm_service.semantic_match_columns_llm(["Txn_Date", "Net_Revenue"], ["timestamp"])
+            assert res["timestamp"]["column"] == "Txn_Date"
+            assert res["timestamp"]["provider"] == "ollama"
+            assert mock_post.call_args_list[0].kwargs["json"]["response_format"] == {"type": "json_object"}
+            assert mock_post.call_args_list[1].kwargs["json"]["format"] == "json"
+    finally:
+        llm_service._GROQ_COOLDOWN_UNTIL = 0.0
+        llm_service._LLM_SCHEMA_CACHE.clear()
+
+
+def test_semantic_json_parsing_fences_trailing_commas_and_hallucinations():
+    """Verify markdown fences, trailing commas, and non-existent column hallucinations are handled."""
+    from backend.app.services import llm_service
+
+    llm_service._LLM_SCHEMA_CACHE.clear()
+    fenced_with_hallucination = (
+        "Here is the mapping:\n"
+        "```json\n"
+        "{\n"
+        '  "timestamp": {"column": "Txn_Date", "confidence": 0.94,},\n'
+        '  "retail_sales_target": {"column": "Invented_Column", "confidence": 0.99},\n'
+        "}\n"
+        "```"
+    )
+    try:
+        with patch("backend.app.services.llm_service._get_config_var", return_value="gsk_test_mock_key"), \
+             patch("backend.app.services.llm_service.call_groq_api", return_value=fenced_with_hallucination):
+            res = llm_service.semantic_match_columns_llm(["Txn_Date", "Net_Revenue"], ["timestamp", "retail_sales_target"])
+            assert res["timestamp"]["column"] == "Txn_Date"
+            assert "retail_sales_target" not in res
+    finally:
+        llm_service._LLM_SCHEMA_CACHE.clear()
+
+
+def test_failed_and_malformed_schema_responses_are_never_cached_while_valid_ones_reuse_cache():
+    """Verify failed/malformed LLM responses allow retry, whereas valid mappings cache by domain+dtypes."""
+    from backend.app.services import llm_service
+
+    llm_service._LLM_SCHEMA_CACHE.clear()
+    try:
+        with patch("backend.app.services.llm_service._get_config_var", return_value="gsk_test_mock_key"), \
+             patch("backend.app.services.llm_service.check_ollama_model_available", return_value=False), \
+             patch(
+                 "backend.app.services.llm_service.call_groq_api",
+                 side_effect=[
+                     None,
+                     "{bad incomplete json",
+                     '{"timestamp": {"column": "Txn_Date", "confidence": 0.9}}',
+                     '{"timestamp": {"column": "Txn_Date", "confidence": 0.88}}',
+                 ],
+             ) as mock_groq:
+            # 1. Transient failure -> {} and NOT cached
+            assert llm_service.semantic_match_columns_llm(["Txn_Date", "Val"], ["timestamp"], domain="retail", column_dtypes={"Txn_Date": "object"}) == {}
+            # 2. Malformed JSON -> {} and NOT cached
+            assert llm_service.semantic_match_columns_llm(["Txn_Date", "Val"], ["timestamp"], domain="retail", column_dtypes={"Txn_Date": "object"}) == {}
+            # 3. Valid JSON succeeds and IS cached
+            res1 = llm_service.semantic_match_columns_llm(["Txn_Date", "Val"], ["timestamp"], domain="retail", column_dtypes={"Txn_Date": "object"})
+            assert res1["timestamp"]["column"] == "Txn_Date"
+            assert mock_groq.call_count == 3
+
+            # 4. Same domain & dtypes -> served from cache (no new Groq call)
+            res2 = llm_service.semantic_match_columns_llm(["Txn_Date", "Val"], ["timestamp"], domain="retail", column_dtypes={"Txn_Date": "object"})
+            assert res2["timestamp"]["column"] == "Txn_Date"
+            assert mock_groq.call_count == 3
+
+            # 5. Different domain/dtypes -> separate cache key -> triggers fresh call
+            res3 = llm_service.semantic_match_columns_llm(["Txn_Date", "Val"], ["timestamp"], domain="electricity", column_dtypes={"Txn_Date": "datetime64"})
+            assert res3["timestamp"]["column"] == "Txn_Date"
+            assert mock_groq.call_count == 4
+    finally:
+        llm_service._LLM_SCHEMA_CACHE.clear()
+
+
+def test_ollama_timeout_falls_back_to_deterministic_without_breaking_geo():
+    """Verify Ollama timeout/failure cleanly falls back to deterministic classification and never caches failure."""
+    from backend.app.services import llm_service
+
+    llm_service._LLM_SCHEMA_CACHE.clear()
+    try:
+        with patch("backend.app.services.llm_service._get_config_var") as mock_cfg, \
+             patch("backend.app.services.llm_service.check_ollama_model_available", return_value=True), \
+             patch("requests.post", side_effect=TimeoutError("Ollama timed out")):
+            mock_cfg.side_effect = lambda key, default=None: None if key == "GROQ_API_KEY" else default
+            geo = llm_service.classify_geographic_columns_llm(["Maharashtra", "TamilNadu"], domain="electricity")
+            assert geo["Maharashtra"]["is_geographic"] is True
+            assert llm_service._LLM_SCHEMA_CACHE == {}
+    finally:
+        llm_service._LLM_SCHEMA_CACHE.clear()
+
+

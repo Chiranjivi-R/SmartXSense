@@ -39,6 +39,8 @@ TIME_KEYWORDS = {
     "date_hour", "period", "timestamp_utc", "time_stamp", "ds",
     "time_index", "datum", "observation_date", "record_date", "read_date",
     "measurement_date", "period_start", "period_end",
+    "txn_date", "txn_datetime", "tx_date", "txdate", "trans_date",
+    "recorded_at", "recorded_ts", "obs_time", "obs_date", "billing_date",
 }
 
 PERSONAL_DATE_KEYWORDS = {
@@ -51,7 +53,9 @@ ELECTRICITY_PRIMARY_DEMAND_KEYWORDS = {
     "grid_load_mw", "hourly_demand_met_mw", "hourly_demand_met", "hourly_demand_met_in_mw",
     "load_mw", "demand_met", "demand_met_mw", "consumption", "energy_consumption",
     "power_consumption", "electricity_consumption", "electricity_demand",
-    "energy_usage", "net_load", "active_power", "total_load", "actual_load",
+    "energy_usage", "power_usage", "electricity_usage", "power_consumed",
+    "energy_consumed", "electricity_consumed", "grid_consumption", "energy_demand",
+    "net_load", "active_power", "total_load", "actual_load",
     "system_load", "aep_mw",
 }
 
@@ -107,10 +111,76 @@ GEOGRAPHIC_KEYWORDS = {
 
 ENTITY_ID_KEYWORDS = {
     "id", "no", "number", "code", "sku", "key", "index", "customer", "invoice",
-    "stock", "product", "store", "item", "user", "order_id", "invoice_no",
-    "stock_code", "customer_id", "invoiceno", "stockcode", "customerid",
-    "meter_id", "meter_no", "meter", "substation", "feeder", "sensor_id",
+    "stock", "product", "store", "store_id", "store_code", "product_id", "item_id",
+    "item", "user", "order_id", "invoice_no", "stock_code", "customer_id",
+    "invoiceno", "stockcode", "customerid", "meter_id", "meter_no", "meter",
+    "substation", "feeder", "sensor_id", "outlet_id", "outlet", "branch_id",
+    "warehouse_id", "facility_id", "plant_id", "site_id", "terminal_id", "account_id",
 }
+
+WEATHER_KEYWORDS = {
+    "temp", "temp_c", "temp_f", "temperature", "temperature_c", "temperature_f",
+    "avg_temp", "min_temp", "max_temp", "ambient_temp", "weather_temp",
+    "humidity", "humidity_pct", "relative_humidity", "rh",
+    "wind", "wind_spd", "wind_speed", "windspeed", "wind_gust",
+    "rainfall", "rainfall_mm", "rain", "precipitation", "precip",
+    "pressure", "barometric_pressure", "cloud", "cloud_cover",
+    "dew_point", "heat_index", "weather", "weather_code",
+    "solar_irradiance", "irradiance", "ghi", "dni", "sunshine",
+}
+
+CALENDAR_KEYWORDS = {
+    "holiday", "is_holiday", "holiday_flag", "day_before_holiday", "day_after_holiday",
+    "holiday_name", "weekday", "day_of_week", "dayofweek", "weekend", "is_weekend",
+    "month", "quarter", "week", "season", "season_code", "payday", "payday_week",
+    "working_day", "is_working_day", "business_day", "festival", "festival_flag",
+}
+
+PII_NAME_TOKENS = {
+    "email", "e_mail", "phone", "mobile", "tel", "cell", "ssn", "sin",
+    "passport", "license", "credit_card", "card_no", "card_num", "dob",
+    "birth_date", "birthdate", "first_name", "last_name", "full_name",
+    "customer_name", "user_name", "username", "password", "secret",
+    "token", "ip_address",
+}
+_PII_EMAIL_VALUE_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
+_PII_SSN_VALUE_RE = re.compile(r"^\d{3}[-\s]?\d{2}[-\s]?\d{4}$")
+_PII_PHONE_VALUE_RE = re.compile(r"^(?:\+?\d{1,3}[\s.-]?)?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}$")
+
+
+def _detect_pii_column(col_str: str, clean: str, series: pd.Series | None = None) -> tuple[bool, str]:
+    """Deterministically identify PII columns via naming conventions or sample value patterns."""
+    clean_no_sep = clean.replace("_", "")
+    clean_tokens = set(clean.split("_"))
+
+    explicit_pii_names = {
+        "customer_id", "customer_name", "first_name", "last_name", "full_name", "name",
+        "date_of_birth", "dob", "birth_date", "birthdate", "phone", "mobile",
+        "email", "e_mail", "address", "postal_code", "zipcode", "zip_code", "pincode",
+        "ssn", "credit_card", "passport", "ip_address", "user_name", "username",
+    }
+    if (
+        clean in explicit_pii_names
+        or any(clean == kw or clean_no_sep == kw.replace("_", "") for kw in PII_NAME_TOKENS)
+        or bool(clean_tokens & PII_NAME_TOKENS)
+    ):
+        return True, f"PII attribute '{col_str}' excluded by deterministic privacy governance."
+
+    if series is not None:
+        sample = series.dropna().astype(str).str.strip().head(20)
+        if not sample.empty:
+            email_hits = sum(bool(_PII_EMAIL_VALUE_RE.match(v)) for v in sample)
+            ssn_hits = sum(bool(_PII_SSN_VALUE_RE.match(v)) for v in sample)
+            phone_hits = sum(bool(_PII_PHONE_VALUE_RE.match(v)) for v in sample)
+            threshold = max(1, int(len(sample) * 0.5))
+            if email_hits >= threshold:
+                return True, f"Column '{col_str}' contains email PII values and is excluded."
+            if ssn_hits >= threshold:
+                return True, f"Column '{col_str}' contains SSN-like PII values and is excluded."
+            if phone_hits >= threshold and not pd.api.types.is_numeric_dtype(series):
+                return True, f"Column '{col_str}' contains phone PII values and is excluded."
+
+    return False, ""
 
 EXCLUDED_PERSONAL_OR_IDENTIFIER_KEYWORDS = {
     "customer_id", "customer_name", "first_name", "last_name", "name",
@@ -356,6 +426,10 @@ class ColumnProfile:
     is_temporal: bool
     sample_values: list[Any] = field(default_factory=list)
     numeric_variance: float = 0.0
+    inf_count: int = 0
+    outlier_count: int = 0
+    is_mixed_type: bool = False
+    is_unsupported_type: bool = False
     semantic_role: str = "unknown"
     confidence: float = 0.0
     role_reason: str = ""
@@ -408,6 +482,10 @@ class ResolvedSchema:
     allow_aggregate: bool = True
     aggregation_disabled_reason: str = ""
     synthetic_time_parts: list[str] = field(default_factory=list)
+    semantic_mappings: dict[str, dict[str, Any]] = field(default_factory=dict)
+    confirmation_required_columns: list[dict[str, Any]] = field(default_factory=list)
+    data_quality_summary: dict[str, Any] = field(default_factory=dict)
+    actionable_hints: list[str] = field(default_factory=list)
 
     @property
     def frequency(self) -> str:
@@ -609,49 +687,96 @@ def profile_columns(df: pd.DataFrame, domain: str = "retail") -> dict[str, Colum
         non_null_count = len(non_null)
         missing_count = n_rows - non_null_count
         missing_ratio = float(missing_count / n_rows) if n_rows > 0 else 1.0
-        unique_count = int(non_null.nunique()) if non_null_count > 0 else 0
+        has_unhashable = bool(
+            not non_null.empty
+            and non_null.head(50).map(lambda v: isinstance(v, (dict, list, set, tuple, bytes))).any()
+        )
+        if has_unhashable:
+            unique_count = non_null_count
+        else:
+            try:
+                unique_count = int(non_null.nunique()) if non_null_count > 0 else 0
+            except TypeError:
+                has_unhashable = True
+                unique_count = non_null_count
         unique_ratio = float(unique_count / non_null_count) if non_null_count > 0 else 0.0
-        is_const = bool(unique_count <= 1 and n_rows > 1)
+        is_const = bool(unique_count <= 1 and n_rows > 1 and not has_unhashable)
 
         # Statistical type inference
         is_num = False
         is_temp = False
         inferred_type = "string"
         variance = 0.0
+        inf_count = 0
+        outlier_count = 0
+        is_mixed_type = False
+        is_unsupported_type = False
+
+        def _count_iqr_outliers(finite_series: pd.Series) -> int:
+            if len(finite_series) < 8:
+                return 0
+            q1 = float(finite_series.quantile(0.25))
+            q3 = float(finite_series.quantile(0.75))
+            iqr = q3 - q1
+            if iqr <= 0:
+                return 0
+            lower = q1 - 1.5 * iqr
+            upper = q3 + 1.5 * iqr
+            return int(((finite_series < lower) | (finite_series > upper)).sum())
 
         if pd.api.types.is_numeric_dtype(series):
             is_num = True
             inferred_type = "integer" if pd.api.types.is_integer_dtype(series) else "float"
-            if len(non_null) > 1:
-                variance = float(non_null.var())
+            num_vals = pd.to_numeric(non_null, errors="coerce")
+            inf_mask = np.isinf(num_vals.to_numpy(dtype="float64", na_value=np.nan)) if not num_vals.empty else np.array([], dtype=bool)
+            inf_count = int(inf_mask.sum()) if len(inf_mask) else 0
+            finite_vals = num_vals[~inf_mask].dropna() if len(inf_mask) else num_vals.dropna()
+            unique_count = int(finite_vals.nunique()) if not finite_vals.empty else 0
+            unique_ratio = float(unique_count / non_null_count) if non_null_count > 0 else 0.0
+            is_const = bool(unique_count <= 1 and n_rows > 1)
+            if len(finite_vals) > 1:
+                variance = float(finite_vals.var())
+            outlier_count = _count_iqr_outliers(finite_vals)
         elif pd.api.types.is_datetime64_any_dtype(series):
             is_temp = True
             inferred_type = "datetime"
         else:
-            # Test numeric sample coercibility safely (support thousands commas & unit suffixes like MW/kWh)
             sample_head = non_null.head(100)
             if not sample_head.empty:
-                sample_strs = sample_head.astype("string").str.strip()
-                numeric_like_mask = sample_strs.str.match(_STRING_NUMERIC_UNIT_RE).fillna(False)
-                coerced_num = to_numeric_clean(sample_head.where(numeric_like_mask, other=np.nan))
-                target_kw_match = any(kw in clean for kw in ("sales", "units", "demand", "load", "qty", "volume", "mw", "kwh", "mwh", "price", "count"))
-                num_thresh = 0.40 if target_kw_match else 0.60
-                if float(coerced_num.notna().mean()) >= num_thresh:
-                    is_num = True
-                    inferred_type = "numeric_coercible"
-                    if coerced_num.dropna().shape[0] > 1:
-                        variance = float(coerced_num.dropna().var())
+                if sample_head.map(lambda v: isinstance(v, (dict, list, set, tuple, bytes))).any():
+                    is_unsupported_type = True
+                    inferred_type = "unsupported_object"
                 else:
-                    # Test datetime sample coercibility only on strings containing digits
-                    has_digits_ratio = float(sample_strs.str.contains(r"\d", regex=True).fillna(False).mean())
-                    if clean not in PERSONAL_DATE_KEYWORDS and has_digits_ratio >= 0.50:
-                        try:
-                            coerced_date = fast_to_datetime(sample_head, errors="coerce")
-                            if float(coerced_date.notna().mean()) > 0.70:
-                                is_temp = True
-                                inferred_type = "datetime_coercible"
-                        except Exception:
-                            pass
+                    sample_strs = sample_head.astype("string").str.strip()
+                    numeric_like_mask = sample_strs.str.match(_STRING_NUMERIC_UNIT_RE).fillna(False)
+                    coerced_num = to_numeric_clean(sample_head.where(numeric_like_mask, other=np.nan))
+                    num_ratio = float(coerced_num.notna().mean())
+                    target_kw_match = any(kw in clean for kw in ("sales", "units", "demand", "load", "qty", "volume", "mw", "kwh", "mwh", "price", "count"))
+                    num_thresh = 0.40 if target_kw_match else 0.60
+                    if num_ratio >= num_thresh:
+                        is_num = True
+                        inferred_type = "numeric_coercible"
+                        finite_sample = coerced_num.replace([np.inf, -np.inf], np.nan).dropna()
+                        if len(finite_sample) > 1:
+                            variance = float(finite_sample.var())
+                        outlier_count = _count_iqr_outliers(finite_sample)
+                        if num_ratio < 0.98:
+                            is_mixed_type = True
+                    else:
+                        # Test datetime sample coercibility only on strings containing digits
+                        has_digits_ratio = float(sample_strs.str.contains(r"\d", regex=True).fillna(False).mean())
+                        parsed_date_ok = False
+                        if clean not in PERSONAL_DATE_KEYWORDS and has_digits_ratio >= 0.50:
+                            try:
+                                coerced_date = fast_to_datetime(sample_head, errors="coerce")
+                                if float(coerced_date.notna().mean()) > 0.70:
+                                    is_temp = True
+                                    inferred_type = "datetime_coercible"
+                                    parsed_date_ok = True
+                            except Exception:
+                                pass
+                        if not parsed_date_ok and 0.15 <= num_ratio < num_thresh:
+                            is_mixed_type = True
 
         sample_vals = [val for val in non_null.head(5).tolist()]
 
@@ -669,6 +794,10 @@ def profile_columns(df: pd.DataFrame, domain: str = "retail") -> dict[str, Colum
             is_temporal=is_temp,
             sample_values=sample_vals,
             numeric_variance=round(variance, 4) if not math.isnan(variance) else 0.0,
+            inf_count=inf_count,
+            outlier_count=outlier_count,
+            is_mixed_type=is_mixed_type,
+            is_unsupported_type=is_unsupported_type,
         )
 
     return profiles
@@ -712,6 +841,18 @@ def detect_candidate_timestamps(
             else:
                 score += 0.40
                 reason_parts.append("Successfully parsed datetime sample (>70% valid dates)")
+
+        # Verify actual date parseability for keyword-matched columns so invalid date strings are rejected
+        if (is_exact_time_kw or is_sub_time_kw) and not prof.is_temporal and prof.inferred_type not in {"integer", "float"}:
+            sample_s = df[col_str].dropna().head(200)
+            if sample_s.empty:
+                continue
+            try:
+                parsed_ratio = float(fast_to_datetime(sample_s, errors="coerce").notna().mean())
+            except Exception:
+                parsed_ratio = 0.0
+            if parsed_ratio < 0.50:
+                continue
 
         # Monotonicity check on non-null values
         if prof.is_temporal or is_exact_time_kw:
@@ -764,8 +905,13 @@ def detect_candidate_targets(
         clean = prof.clean_name
         clean_no_sep = clean.replace("_", "")
 
-        # Target must be numeric (or coercible to numeric)
+        # Target must be numeric (or coercible to numeric), finite, and never PII
         if not prof.is_numeric:
+            continue
+        if prof.inf_count > 0 and prof.unique_count == 0:
+            continue
+        is_pii, _ = _detect_pii_column(col_str, clean, df[col_str])
+        if is_pii:
             continue
 
         # Zero variance (constant target) is disqualified from time-series forecasting
@@ -811,7 +957,7 @@ def detect_candidate_targets(
             regex_kw = bool(target_regex.search(clean))
             sub_kw = any(kw in clean for kw in target_kws if len(kw) >= 3)
             has_supply_token = bool(clean_tokens & ELECTRICITY_SUPPLY_TOKENS) and not any(
-                d in clean for d in ("demand", "load", "consumption", "usage")
+                d in clean for d in ("demand", "load", "consumption", "consumed", "usage")
             )
 
             if exact_kw:
@@ -829,7 +975,7 @@ def detect_candidate_targets(
                 reason_parts.append("Matched electricity measurement unit (MW/kWh/MWh)")
 
             if exact_primary or (
-                any(d in clean for d in ("demand", "load", "consumption")) and not has_supply_token
+                any(d in clean for d in ("demand", "load", "consumption", "consumed", "usage")) and not has_supply_token
             ):
                 score += 0.20
                 reason_parts.append("Matched primary electricity demand/load/consumption concept")
@@ -872,32 +1018,61 @@ def detect_candidate_targets(
     return candidates
 
 
-def detect_frequency_and_temporal_stats(
+def analyze_temporal_consistency(
     df: pd.DataFrame,
     time_col: str | None,
-) -> tuple[str, int, int, bool]:
-    """Inspect temporal frequency, unique timestamps, duplicates, and sorting."""
+) -> dict[str, Any]:
+    """Inspect temporal frequency, invalid timestamps, duplicate timestamps, gaps, and sorting."""
+    default_info: dict[str, Any] = {
+        "frequency": "unknown",
+        "unique_timestamps": 0,
+        "duplicate_timestamps": 0,
+        "is_chronological": False,
+        "invalid_timestamp_count": 0,
+        "invalid_timestamp_ratio": 0.0,
+        "regularity_ratio": 0.0,
+        "gap_count": 0,
+        "dominant_interval_seconds": None,
+        "is_irregular": False,
+    }
     if not time_col or time_col not in df.columns or df.empty:
-        return "unknown", 0, 0, False
+        return default_info
 
+    non_null_raw = df[time_col].dropna()
     parsed = fast_to_datetime(df[time_col], errors="coerce")
     valid = parsed.dropna()
-    total_valid = len(valid)
+    total_non_null = int(len(non_null_raw))
+    total_valid = int(len(valid))
+    invalid_count = max(0, total_non_null - total_valid)
+    invalid_ratio = round(float(invalid_count / total_non_null), 4) if total_non_null > 0 else 0.0
+
     if total_valid == 0:
-        return "unknown", 0, 0, False
+        return {
+            **default_info,
+            "invalid_timestamp_count": invalid_count,
+            "invalid_timestamp_ratio": invalid_ratio,
+        }
 
     unique_ts = int(valid.nunique())
     dup_ts = total_valid - unique_ts
     is_chronological = bool(valid.is_monotonic_increasing)
 
     detected_freq = "unknown"
+    regularity_ratio = 1.0 if unique_ts <= 2 else 0.0
+    gap_count = 0
+    dominant_secs: float | None = None
+    is_irregular = False
+
     if unique_ts > 2:
         sorted_ts = valid.drop_duplicates().sort_values()
         diffs = sorted_ts.diff().dropna()
+        diff_secs = diffs.dt.total_seconds()
+        positive_diffs = diff_secs[diff_secs > 0]
         mode_diff = diffs.mode()
-        if not mode_diff.empty:
+        if not mode_diff.empty and not positive_diffs.empty:
             td = mode_diff.iloc[0]
-            secs = td.total_seconds()
+            secs = float(td.total_seconds())
+            dominant_secs = secs
             if 800 <= secs <= 1000:
                 detected_freq = "15min"
             elif 1700 <= secs <= 1900:
@@ -910,12 +1085,58 @@ def detect_frequency_and_temporal_stats(
                 detected_freq = "weekly"
             elif 2400000 <= secs <= 2700000:
                 detected_freq = "monthly"
+            elif 7600000 <= secs <= 8050000:
+                detected_freq = "quarterly"
+            elif 31400000 <= secs <= 31700000:
+                detected_freq = "yearly"
             else:
                 detected_freq = str(td)
+
+            if detected_freq == "monthly":
+                consistent_mask = (positive_diffs >= 2400000) & (positive_diffs <= 2700000)
+            elif detected_freq == "quarterly":
+                consistent_mask = (positive_diffs >= 7600000) & (positive_diffs <= 8050000)
+            elif detected_freq == "yearly":
+                consistent_mask = (positive_diffs >= 31400000) & (positive_diffs <= 31700000)
+            else:
+                tol = max(60.0, 0.15 * secs)
+                consistent_mask = (positive_diffs >= (secs - tol)) & (positive_diffs <= (secs + tol))
+
+            regularity_ratio = round(float(consistent_mask.mean()), 4)
+            gap_count = int((positive_diffs > (secs * 1.5)).sum()) if secs > 0 else 0
+            if len(positive_diffs) >= 4 and regularity_ratio < 0.60:
+                is_irregular = True
+                detected_freq = "irregular"
         else:
+            is_irregular = True
             detected_freq = "irregular"
 
-    return detected_freq, unique_ts, dup_ts, is_chronological
+    return {
+        "frequency": detected_freq,
+        "unique_timestamps": unique_ts,
+        "duplicate_timestamps": dup_ts,
+        "is_chronological": is_chronological,
+        "invalid_timestamp_count": invalid_count,
+        "invalid_timestamp_ratio": invalid_ratio,
+        "regularity_ratio": regularity_ratio,
+        "gap_count": gap_count,
+        "dominant_interval_seconds": dominant_secs,
+        "is_irregular": is_irregular,
+    }
+
+
+def detect_frequency_and_temporal_stats(
+    df: pd.DataFrame,
+    time_col: str | None,
+) -> tuple[str, int, int, bool]:
+    """Inspect temporal frequency, unique timestamps, duplicates, and sorting."""
+    info = analyze_temporal_consistency(df, time_col)
+    return (
+        info["frequency"],
+        info["unique_timestamps"],
+        info["duplicate_timestamps"],
+        info["is_chronological"],
+    )
 
 
 def detect_wide_geographic_series(
@@ -1263,40 +1484,7 @@ def discover_features_and_resolve_schema(
     elif time_candidates:
         selected_time, time_conf, _ = time_candidates[0]
 
-    # LLM-assisted fallback when rule-based timestamp confidence is low (validated strictly against values)
-    if (not selected_time or time_conf < 0.65) and not explicit_time_col and len(work_df.columns) > 0:
-        try:
-            from backend.app.services.llm_service import semantic_match_columns_llm
-            sample_preview = {
-                str(c): [str(v) for v in work_df[c].dropna().head(3).tolist()]
-                for c in work_df.columns[:25]
-            }
-            llm_time = semantic_match_columns_llm(
-                [str(c) for c in work_df.columns],
-                ["timestamp"],
-                sample_data=sample_preview,
-            )
-            suggested_ts = (llm_time.get("timestamp") or {}).get("column")
-            if suggested_ts and suggested_ts in work_df.columns:
-                ts_sample = work_df[suggested_ts].dropna().head(100)
-                if not ts_sample.empty:
-                    parsed_ratio = float(fast_to_datetime(ts_sample, errors="coerce").notna().mean())
-                    if parsed_ratio >= 0.70:
-                        selected_time = suggested_ts
-                        time_conf = max(time_conf, float(llm_time["timestamp"].get("confidence", 0.75)))
-                        validation_warnings.append(
-                            f"Timestamp column '{suggested_ts}' mapped via semantic schema inference (verified {parsed_ratio*100:.0f}% valid dates)."
-                        )
-        except Exception:
-            pass
-
-    if not selected_time:
-        validation_issues.append(
-            "No valid chronological date/time column detected in dataset. "
-            "Forecasting requires a date/time index column (e.g. Datetime, Date, timestamp)."
-        )
-
-    # 3. Target column discovery, resolution & ambiguity handling
+    # 3. Target & Wide-Format Geographic Pre-Discovery
     is_multiseries = False
     dataset_format = "tabular_single"
     detected_geographic_series: list[str] = []
@@ -1313,8 +1501,8 @@ def discover_features_and_resolve_schema(
     ambiguous_targets: list[str] = []
 
     canonical_target = CANONICAL_TARGETS.get(domain_clean, "target")
+    leakage_set = LEAKAGE_COLUMNS.get(domain_clean, set())
 
-    # Inspect for wide-format geographic multi-series
     wide_geo_meta = detect_wide_geographic_series(work_df, profiles, selected_time, domain=domain_clean)
     allow_aggregate = False
     aggregation_disabled_reason = ""
@@ -1322,45 +1510,279 @@ def discover_features_and_resolve_schema(
     unit_source = "unspecified"
     unit_label = "Electricity Demand (unit unspecified)" if domain_clean == "electricity" else "Sales / Quantity (unit unspecified)"
 
-    if wide_geo_meta["is_multiseries"]:
-        is_multiseries = True
-        dataset_format = "wide_multiseries"
-        detected_geographic_series = wide_geo_meta["component_series"]
-        geographic_level = wide_geo_meta["geographic_level"]
-        parent_level = wide_geo_meta["parent_level"]
-        detected_parent_totals = wide_geo_meta["parent_totals"]
-        excluded_series_info = wide_geo_meta["excluded_series"]
-        aggregation_coverage = wide_geo_meta["coverage_meta"]
-        allow_aggregate = wide_geo_meta.get("allow_aggregate", True)
-        aggregation_disabled_reason = wide_geo_meta.get("aggregation_disabled_reason", "")
-        unit = wide_geo_meta.get("unit", "Unspecified in source")
-        unit_source = wide_geo_meta.get("unit_source", "unspecified")
-        unit_label = wide_geo_meta.get("unit_label", "Electricity Demand (unit unspecified)")
+    def _apply_wide_geo(meta: dict[str, Any]) -> None:
+        nonlocal is_multiseries, dataset_format, detected_geographic_series, geographic_level
+        nonlocal parent_level, detected_parent_totals, excluded_series_info, aggregation_coverage
+        nonlocal allow_aggregate, aggregation_disabled_reason, unit, unit_source, unit_label
+        if meta.get("is_multiseries"):
+            is_multiseries = True
+            dataset_format = "wide_multiseries"
+            detected_geographic_series = meta["component_series"]
+            geographic_level = meta["geographic_level"]
+            parent_level = meta["parent_level"]
+            detected_parent_totals = meta["parent_totals"]
+            excluded_series_info = meta["excluded_series"]
+            aggregation_coverage = meta["coverage_meta"]
+            allow_aggregate = meta.get("allow_aggregate", True)
+            aggregation_disabled_reason = meta.get("aggregation_disabled_reason", "")
+            unit = meta.get("unit", "Unspecified in source")
+            unit_source = meta.get("unit_source", "unspecified")
+            unit_label = meta.get("unit_label", "Electricity Demand (unit unspecified)")
+
+    _apply_wide_geo(wide_geo_meta)
+
+    # 3b. ONE Batched Semantic Mapping Call ONLY for genuinely unresolved columns
+    need_ts_llm = (not selected_time or time_conf < 0.70) and not explicit_time_col
+    need_tgt_llm = (not target_candidates or target_candidates[0][1] < 0.70) and not is_multiseries and not explicit_target
+    strong_target_cols = {c[0] for c in target_candidates if c[1] >= 0.70}
+    target_kws = RETAIL_TARGET_KEYWORDS if domain_clean == "retail" else ELECTRICITY_TARGET_KEYWORDS
+    target_regex = RETAIL_TARGET_REGEX if domain_clean == "retail" else ELECTRICITY_TARGET_REGEX
+
+    def _is_known_deterministically(col_str: str, prof: ColumnProfile) -> bool:
+        clean = prof.clean_name
+        clean_no_sep = clean.replace("_", "")
+        if col_str in synth_parts:
+            return True
+        if col_str == explicit_time_col or col_str == explicit_target or (isinstance(explicit_mapping, dict) and col_str in explicit_mapping):
+            return True
+        if col_str == selected_time and time_conf >= 0.70:
+            return True
+        if col_str in strong_target_cols:
+            return True
+        if is_multiseries and (col_str in detected_geographic_series or col_str in detected_parent_totals):
+            return True
+        if clean in leakage_set or prof.is_constant:
+            return True
+        is_pii, _ = _detect_pii_column(col_str, clean, work_df[col_str])
+        if is_pii or any(clean.endswith(sfx) for sfx in ("_id", "_no", "_key", "_sku")):
+            return True
+        for kw_set in (
+            EXCLUDED_PERSONAL_OR_IDENTIFIER_KEYWORDS,
+            ENTITY_ID_KEYWORDS,
+            GEOGRAPHIC_KEYWORDS,
+            WEATHER_KEYWORDS,
+            CALENDAR_KEYWORDS,
+            PRICE_KEYWORDS,
+            PROMO_KEYWORDS,
+            TIME_KEYWORDS,
+            target_kws,
+        ):
+            if any(clean == kw or clean_no_sep == kw.replace("_", "") for kw in kw_set):
+                return True
+        if target_regex.search(clean):
+            return True
+        if any(kw in clean for kw in ("country", "state", "city", "region", "district", "location", "zone", "temp", "wind", "humid", "rain", "holiday")):
+            return True
+        return False
+
+    unresolved_columns: list[str] = []
+    if len(work_df.columns) > 0 and not (explicit_time_col and explicit_target):
+        for col_str, prof in profiles.items():
+            if col_str in synth_parts:
+                continue
+            if is_multiseries and (col_str in detected_geographic_series or col_str in detected_parent_totals):
+                continue
+            if not _is_known_deterministically(col_str, prof):
+                unresolved_columns.append(col_str)
+            elif need_ts_llm and (col_str == selected_time or prof.is_temporal) and col_str != explicit_time_col:
+                if col_str not in unresolved_columns:
+                    unresolved_columns.append(col_str)
+            elif need_tgt_llm and prof.is_numeric and col_str != selected_time and prof.missing_ratio <= 0.50:
+                is_pii, _ = _detect_pii_column(col_str, prof.clean_name, work_df[col_str])
+                if not is_pii and col_str not in unresolved_columns:
+                    unresolved_columns.append(col_str)
+
+    llm_validated_roles: dict[str, dict[str, Any]] = {}
+    llm_rejected_roles: dict[str, dict[str, Any]] = {}
+    confirmation_required_columns: list[dict[str, Any]] = []
+
+    if unresolved_columns:
+        try:
+            from backend.app.services.llm_service import (
+                build_compact_column_metadata,
+                classify_dataset_columns_llm,
+            )
+            compact_meta = build_compact_column_metadata(work_df, max_samples=3)
+            batched_llm = classify_dataset_columns_llm(
+                compact_meta,
+                domain=domain_clean,
+                unresolved_columns=unresolved_columns,
+            )
+        except Exception:
+            batched_llm = {}
+
+        for col_str, suggestion in batched_llm.items():
+            if col_str not in work_df.columns or col_str not in profiles or not isinstance(suggestion, dict):
+                continue
+            prof = profiles[col_str]
+            clean = prof.clean_name
+            clean_no_sep = clean.replace("_", "")
+            role = str(suggestion.get("role") or "").strip().lower()
+            try:
+                conf = float(suggestion.get("confidence", 0.0))
+            except (TypeError, ValueError):
+                conf = 0.0
+            family = str(suggestion.get("semantic_family") or role).strip() or role
+            reason = str(suggestion.get("reason") or f"Batched LLM classification as '{role}'").strip()
+
+            if conf < 0.50:
+                llm_rejected_roles[col_str] = {
+                    "column": col_str,
+                    "role": role,
+                    "confidence": conf,
+                    "validation_status": "rejected_low_confidence",
+                    "reason": f"Rejected suggestion (confidence {conf:.2f} < 0.50 threshold).",
+                }
+                continue
+
+            requires_conf = 0.50 <= conf < 0.70
+
+            # Python PII guard always overrides LLM
+            is_pii, pii_reason = _detect_pii_column(col_str, clean, work_df[col_str])
+            if is_pii and role != "ignore_pii":
+                llm_validated_roles[col_str] = {
+                    "column": col_str,
+                    "role": "ignore_pii",
+                    "semantic_family": "pii_personal",
+                    "confidence": 0.99,
+                    "reason": pii_reason,
+                    "validation_status": "overridden_by_python_pii_guard",
+                    "requires_confirmation": False,
+                }
+                continue
+
+            if role == "timestamp":
+                if explicit_time_col:
+                    continue
+                is_personal_date = clean in PERSONAL_DATE_KEYWORDS or any(kw in clean for kw in PERSONAL_DATE_KEYWORDS)
+                ts_sample = work_df[col_str].dropna().head(100)
+                parsed_ratio = 0.0
+                if not ts_sample.empty and (prof.inferred_type not in {"integer", "float"} or pd.api.types.is_datetime64_any_dtype(work_df[col_str])):
+                    try:
+                        parsed_ratio = float(fast_to_datetime(ts_sample, errors="coerce").notna().mean())
+                    except Exception:
+                        parsed_ratio = 0.0
+                if is_personal_date or is_pii or parsed_ratio < 0.70:
+                    llm_rejected_roles[col_str] = {
+                        "column": col_str,
+                        "role": role,
+                        "confidence": conf,
+                        "validation_status": "rejected_invalid_timestamp",
+                        "reason": f"LLM suggested timestamp '{col_str}', failed Python datetime validation ({parsed_ratio*100:.0f}% valid).",
+                    }
+                    continue
+                llm_validated_roles[col_str] = {
+                    "column": col_str,
+                    "role": "timestamp",
+                    "semantic_family": family or "date_time",
+                    "confidence": conf,
+                    "reason": f"{reason} (verified {parsed_ratio*100:.0f}% valid dates)",
+                    "validation_status": "requires_confirmation" if requires_conf else "validated",
+                    "requires_confirmation": requires_conf,
+                }
+                if not selected_time or conf > time_conf:
+                    prev_time = selected_time
+                    selected_time = col_str
+                    time_conf = max(time_conf, conf)
+                    time_candidates = [(col_str, round(conf, 2), llm_validated_roles[col_str]["reason"])] + [
+                        c for c in time_candidates if c[0] != col_str
+                    ]
+                    if prev_time != selected_time and not is_multiseries:
+                        wide_geo_meta = detect_wide_geographic_series(work_df, profiles, selected_time, domain=domain_clean)
+                        _apply_wide_geo(wide_geo_meta)
+                if requires_conf:
+                    confirmation_required_columns.append(dict(llm_validated_roles[col_str]))
+                    validation_warnings.append(
+                        f"Timestamp column '{col_str}' suggested with moderate confidence ({conf:.2f}); please confirm."
+                    )
+                else:
+                    validation_warnings.append(
+                        f"Timestamp column '{col_str}' mapped via semantic schema inference (verified {parsed_ratio*100:.0f}% valid dates)."
+                    )
+                continue
+
+            if role == "target":
+                is_entity_kw = any(clean == kw or clean_no_sep == kw.replace("_", "") for kw in ENTITY_ID_KEYWORDS)
+                if (
+                    col_str == selected_time
+                    or is_pii
+                    or is_entity_kw
+                    or not prof.is_numeric
+                    or (n_rows > 1 and (prof.is_constant or prof.numeric_variance <= 1e-8))
+                    or prof.missing_ratio > 0.50
+                ):
+                    llm_rejected_roles[col_str] = {
+                        "column": col_str,
+                        "role": role,
+                        "confidence": conf,
+                        "validation_status": "rejected_invalid_target",
+                        "reason": f"LLM suggested target '{col_str}', failed numeric/variance/missingness/ID governance validation.",
+                    }
+                    continue
+
+                llm_validated_roles[col_str] = {
+                    "column": col_str,
+                    "role": "target",
+                    "semantic_family": family or canonical_target,
+                    "confidence": conf,
+                    "reason": reason,
+                    "validation_status": "requires_confirmation" if requires_conf else "validated",
+                    "requires_confirmation": requires_conf,
+                }
+                if not explicit_target and not is_multiseries:
+                    existing_idx = next((idx for idx, item in enumerate(target_candidates) if item[0] == col_str), None)
+                    cand_reason = f"Validated numeric candidate mapped semantically ({family}); {reason}"
+                    cand_score = round(conf, 2)
+                    if existing_idx is not None:
+                        old_name, old_score, old_reason = target_candidates[existing_idx]
+                        if cand_score > old_score:
+                            target_candidates[existing_idx] = (old_name, cand_score, cand_reason)
+                    else:
+                        target_candidates.append((col_str, cand_score, cand_reason))
+                    target_candidates.sort(key=lambda x: x[1], reverse=True)
+                continue
+
+            if role == "numeric_predictor" and not prof.is_numeric:
+                llm_rejected_roles[col_str] = {
+                    "column": col_str,
+                    "role": role,
+                    "confidence": conf,
+                    "validation_status": "rejected_non_numeric_predictor",
+                    "reason": f"LLM suggested numeric_predictor for non-numeric column '{col_str}'; using Python dtype fallback.",
+                }
+                continue
+
+            llm_validated_roles[col_str] = {
+                "column": col_str,
+                "role": role,
+                "semantic_family": family,
+                "confidence": conf,
+                "reason": reason,
+                "validation_status": "requires_confirmation" if requires_conf else "validated",
+                "requires_confirmation": requires_conf,
+            }
+            if requires_conf:
+                confirmation_required_columns.append(dict(llm_validated_roles[col_str]))
+
+    if not selected_time:
+        # Check if a keyword-matched timestamp column existed but failed date parsing
+        bad_ts_cols = []
+        for c_str, c_prof in profiles.items():
+            c_clean = c_prof.clean_name
+            if any(c_clean == kw or c_clean.replace("_", "") == kw.replace("_", "") for kw in TIME_KEYWORDS if kw != "year"):
+                bad_ts_cols.append(c_str)
+        if bad_ts_cols:
+            validation_issues.append(
+                f"Timestamp column '{bad_ts_cols[0]}' contains invalid or unparseable date values. "
+                "Provide valid chronological dates (e.g. YYYY-MM-DD or YYYY-MM-DD HH:MM:SS)."
+            )
+        else:
+            validation_issues.append(
+                "No valid chronological date/time column detected in dataset. "
+                "Forecasting requires a date/time index column (e.g. Datetime, Date, timestamp)."
+            )
 
     aggregate_label = f"All {str(geographic_level or 'state').replace('_', ' ').title()}s (Aggregate)"
-
-    # LLM-assisted target fallback ONLY if heuristics found no candidates on non-multiseries datasets
-    if not target_candidates and not is_multiseries and not explicit_target and selected_time:
-        try:
-            from backend.app.services.llm_service import semantic_match_columns_llm
-            concept = "electricity_demand_target" if domain_clean == "electricity" else "retail_sales_target"
-            sample_preview = {
-                str(c): [str(v) for v in work_df[c].dropna().head(3).tolist()]
-                for c in work_df.columns[:25]
-            }
-            llm_tgt = semantic_match_columns_llm(
-                [str(c) for c in work_df.columns if c != selected_time],
-                [concept],
-                sample_data=sample_preview,
-            )
-            suggested_tgt = (llm_tgt.get(concept) or {}).get("column")
-            if suggested_tgt and suggested_tgt in profiles and suggested_tgt != selected_time:
-                t_prof = profiles[suggested_tgt]
-                if t_prof.is_numeric and not (n_rows > 1 and (t_prof.is_constant or t_prof.numeric_variance <= 1e-8)) and t_prof.missing_ratio <= 0.50:
-                    conf = float(llm_tgt[concept].get("confidence", 0.70))
-                    target_candidates.append((suggested_tgt, min(0.85, conf), f"Validated numeric candidate mapped semantically ({concept})"))
-        except Exception:
-            pass
 
     if explicit_target and explicit_target in work_df.columns:
         # User explicit selection takes absolute precedence
@@ -1422,7 +1844,14 @@ def discover_features_and_resolve_schema(
                     )
         elif len(target_candidates) == 1:
             selected_target, target_conf, _ = target_candidates[0]
-            is_ambiguous = False
+            if 0.50 <= target_conf < 0.70:
+                is_ambiguous = True
+                ambiguous_targets = [selected_target]
+                validation_warnings.append(
+                    f"Target column '{selected_target}' suggested with moderate confidence ({target_conf:.2f}); please confirm target selection."
+                )
+            else:
+                is_ambiguous = False
         else:
             # Check score gap between top two candidates
             top_name, top_score, _ = target_candidates[0]
@@ -1449,8 +1878,27 @@ def discover_features_and_resolve_schema(
     if selected_target and not (is_multiseries and selected_target == aggregate_label):
         unit, unit_source, unit_label = detect_target_unit(selected_target, domain=domain_clean)
 
-    # 4. Temporal Profile
-    temporal_freq, unique_ts, dup_ts, is_chronological = detect_frequency_and_temporal_stats(work_df, selected_time)
+    # 4. Temporal Profile & Consistency
+    temporal_info = analyze_temporal_consistency(work_df, selected_time)
+    temporal_freq = temporal_info["frequency"]
+    unique_ts = temporal_info["unique_timestamps"]
+    dup_ts = temporal_info["duplicate_timestamps"]
+    is_chronological = temporal_info["is_chronological"]
+    actionable_hints: list[str] = []
+
+    if temporal_info["invalid_timestamp_count"] > 0 and selected_time:
+        inv_cnt = temporal_info["invalid_timestamp_count"]
+        inv_pct = temporal_info["invalid_timestamp_ratio"] * 100.0
+        if temporal_info["invalid_timestamp_ratio"] >= 0.50:
+            validation_issues.append(
+                f"Timestamp column '{selected_time}' has {inv_cnt} invalid/unparseable date values ({inv_pct:.1f}%)."
+            )
+            actionable_hints.append(f"Clean or standardize date formats in '{selected_time}' (e.g. YYYY-MM-DD).")
+        else:
+            validation_warnings.append(
+                f"Timestamp column '{selected_time}' has {inv_cnt} invalid date row(s) ({inv_pct:.1f}%) that will be excluded during cleaning."
+            )
+            actionable_hints.append(f"Review malformed date entries in '{selected_time}' so historical rows are not dropped.")
 
     if dup_ts > 0 and n_rows > 0:
         validation_warnings.append(
@@ -1458,12 +1906,61 @@ def discover_features_and_resolve_schema(
             "They will be aggregated deterministically to forecasting frequency."
         )
 
+    if selected_time and unique_ts >= 3 and not is_chronological:
+        validation_warnings.append(
+            f"Observations in '{selected_time}' are not in ascending chronological order and will be sorted."
+        )
+
+    if temporal_info["is_irregular"]:
+        validation_warnings.append(
+            f"Inconsistent temporal frequency detected (regularity {temporal_info['regularity_ratio']*100:.0f}%, {temporal_info['gap_count']} gap(s)). "
+            "Forecasting models sensitive to uniform spacing may be restricted."
+        )
+        actionable_hints.append("Resample or fill timestamp gaps before running ARIMA/SARIMA or seasonal sequence models.")
+    elif unique_ts >= 5 and 0.60 <= temporal_info["regularity_ratio"] < 0.90 and temporal_info["gap_count"] > 0:
+        validation_warnings.append(
+            f"Detected '{temporal_freq}' cadence with {temporal_info['gap_count']} missing interval gap(s) ({temporal_info['regularity_ratio']*100:.0f}% regularity)."
+        )
+
     if n_rows >= 30 and unique_ts > 0 and unique_ts < 5:
         validation_issues.append(
             "Timestamp column contains insufficient unique temporal observations (< 5 unique timestamps)."
         )
+        actionable_hints.append("Upload at least 10+ distinct timestamps (30+ recommended) for forecasting.")
 
-    # 5. Role Classification across all columns
+    # Normalized header collisions & exact duplicate row checks
+    norm_header_groups: dict[str, list[str]] = {}
+    for orig_col in original_cols:
+        norm_k = _clean_name(orig_col) or "unnamed_column"
+        norm_header_groups.setdefault(norm_k, []).append(orig_col)
+    normalized_collisions = {k: v for k, v in norm_header_groups.items() if len(v) > 1}
+    if normalized_collisions:
+        validation_warnings.append(
+            f"Columns collide after header normalization: {normalized_collisions}. Duplicate names are preserved with suffixes."
+        )
+
+    exact_duplicate_rows = 0
+    if not work_df.empty:
+        try:
+            exact_duplicate_rows = int(work_df.duplicated().sum())
+        except TypeError:
+            exact_duplicate_rows = 0
+        if exact_duplicate_rows > 0:
+            validation_warnings.append(
+                f"Dataset contains {exact_duplicate_rows} exact duplicate record(s) which will be deduplicated cleanly."
+            )
+
+    if 0 < n_rows < 10:
+        validation_warnings.append(
+            f"Dataset has only {n_rows} historical observation(s); full forecasting feature splits and deep/statistical models require at least 10 rows (30+ recommended)."
+        )
+        actionable_hints.append("Upload additional historical rows for full multi-model benchmarking.")
+    elif 10 <= n_rows < 30:
+        validation_warnings.append(
+            f"Limited historical observations ({n_rows} rows); only lightweight forecasting models will be eligible."
+        )
+
+    # 5. Role Classification across all columns (supporting unified 9 roles)
     column_roles: dict[str, str] = {}
     canonical_mapping: dict[str, str] = {}
     reverse_mapping: dict[str, str] = {}
@@ -1473,61 +1970,164 @@ def discover_features_and_resolve_schema(
     entity_cols: list[str] = []
     excluded_cols: list[str] = []
     excluded_reasons: dict[str, str] = {}
+    semantic_mappings: dict[str, dict[str, Any]] = {}
 
-    leakage_set = LEAKAGE_COLUMNS.get(domain_clean, set())
+    def _record_role(
+        col_name: str,
+        role: str,
+        semantic_family: str,
+        confidence: float,
+        reason: str,
+        *,
+        requires_confirmation: bool = False,
+        validation_status: str = "validated",
+        column_role_override: str | None = None,
+    ) -> None:
+        cr = column_role_override or role
+        column_roles[col_name] = cr
+        prof_obj = profiles[col_name]
+        prof_obj.semantic_role = role
+        prof_obj.confidence = round(float(confidence), 4)
+        prof_obj.role_reason = reason
+        semantic_mappings[col_name] = {
+            "column": col_name,
+            "role": role,
+            "semantic_family": semantic_family,
+            "confidence": round(float(confidence), 4),
+            "reason": reason,
+            "requires_confirmation": bool(requires_confirmation),
+            "validation_status": validation_status,
+        }
 
     for col_str, prof in profiles.items():
         clean = prof.clean_name
         clean_no_sep = clean.replace("_", "")
+        clean_tokens = set(clean.split("_"))
+        llm_info = llm_validated_roles.get(col_str)
+        llm_role = llm_info["role"] if llm_info else None
+        llm_conf = float(llm_info["confidence"]) if llm_info else 0.0
+        llm_family = str(llm_info.get("semantic_family") or llm_role or "") if llm_info else ""
+        llm_reason = str(llm_info.get("reason") or "") if llm_info else ""
+        llm_req_conf = bool(llm_info.get("requires_confirmation", False)) if llm_info else False
+        llm_val_status = str(llm_info.get("validation_status") or "validated") if llm_info else "validated"
 
         # 1. Primary Timestamp Role
         if col_str == selected_time:
-            column_roles[col_str] = "timestamp"
+            _record_role(
+                col_str,
+                "timestamp",
+                llm_family or "date_time",
+                time_conf,
+                llm_reason or "Primary forecasting timestamp column",
+                requires_confirmation=bool(llm_req_conf or (0.50 <= time_conf < 0.70 and col_str != explicit_time_col)),
+                validation_status=llm_val_status if llm_role == "timestamp" else "validated",
+            )
             canonical_mapping[col_str] = "timestamp"
             reverse_mapping["timestamp"] = col_str
             continue
 
         # 1b. Date/time components merged into synthesized timestamp
         if col_str in synth_parts:
-            column_roles[col_str] = "timestamp_component"
+            _record_role(
+                col_str,
+                "calendar",
+                "timestamp_component",
+                0.95,
+                "Calendar part merged into synthesized forecasting timestamp",
+                column_role_override="timestamp_component",
+            )
             continue
 
         # 2. Primary Target Role
         if col_str == selected_target:
-            column_roles[col_str] = "target"
+            _record_role(
+                col_str,
+                "target",
+                llm_family or (f"{domain_clean}_target"),
+                target_conf,
+                llm_reason or f"Primary {domain_clean} forecasting target",
+                requires_confirmation=bool(0.50 <= target_conf < 0.70 and col_str != explicit_target),
+                validation_status=llm_val_status if llm_role == "target" else "validated",
+            )
             canonical_mapping[col_str] = canonical_target
             reverse_mapping[canonical_target] = col_str
             continue
 
-        # 3. Leakage Exclusion (e.g. current-period revenue when forecasting sales)
-        if clean in leakage_set:
-            excluded_cols.append(col_str)
-            excluded_reasons[col_str] = f"Potential target leakage variable ({clean}) excluded from predictors."
-            column_roles[col_str] = "excluded_leakage"
+        # 2b. Wide multiseries parent / geographic component targets
+        if is_multiseries and col_str in detected_parent_totals:
+            _record_role(col_str, "target", "geographic_parent_total", 0.90, "Existing parent aggregate total column (kept separate to prevent double-counting)")
+            continue
+        if is_multiseries and col_str in detected_geographic_series:
+            _record_role(col_str, "target", f"{domain_clean}_geographic_series", 0.90, f"Geographic {geographic_level or 'series'} target column")
             continue
 
-        # 4. Personal Information & Index Exclusion
+        # 3. Leakage Exclusion (e.g. current-period revenue when forecasting unit sales)
+        if clean in leakage_set:
+            excluded_cols.append(col_str)
+            reason = f"Potential target leakage variable ({clean}) excluded from predictors."
+            excluded_reasons[col_str] = reason
+            _record_role(col_str, "ignore_pii", "target_leakage", 0.95, reason, column_role_override="excluded_leakage")
+            continue
+
+        # 4. PII Governance Exclusion (deterministic OR LLM ignore_pii)
+        is_pii, pii_reason = _detect_pii_column(col_str, clean, work_df[col_str])
+        if is_pii or llm_role == "ignore_pii":
+            excluded_cols.append(col_str)
+            reason = pii_reason or llm_reason or "Sensitive personal attribute (PII) excluded from forecasting predictors."
+            excluded_reasons[col_str] = reason
+            _record_role(
+                col_str,
+                "ignore_pii",
+                llm_family or "pii_personal",
+                0.99 if is_pii else llm_conf,
+                reason,
+                requires_confirmation=False if is_pii else llm_req_conf,
+                validation_status=llm_val_status if llm_role == "ignore_pii" else "validated",
+            )
+            continue
+
+        # 4b. Row Index / Technical Identifier Exclusion (EXCLUDED_PERSONAL_OR_IDENTIFIER_KEYWORDS)
         if any(clean == kw or clean_no_sep == kw.replace("_", "") for kw in EXCLUDED_PERSONAL_OR_IDENTIFIER_KEYWORDS):
             excluded_cols.append(col_str)
-            excluded_reasons[col_str] = "Personal identifier or row index excluded from model predictors."
-            column_roles[col_str] = "excluded_identifier"
+            reason = "Personal identifier or row index excluded from model predictors."
+            excluded_reasons[col_str] = reason
+            _record_role(col_str, "identifier", "technical_identifier", 0.95, reason)
             continue
 
         # 5. Constant Columns Exclusion
         if prof.is_constant:
             excluded_cols.append(col_str)
-            excluded_reasons[col_str] = "Zero-variance constant column excluded from predictors."
-            column_roles[col_str] = "excluded_constant"
+            reason = "Zero-variance constant column excluded from predictors."
+            excluded_reasons[col_str] = reason
+            _record_role(col_str, "numeric_predictor" if prof.is_numeric else "categorical_predictor", "constant", 0.95, reason, column_role_override="excluded_constant")
+            continue
+
+        # 5b. Unsupported Complex/Nested Type Exclusion
+        if prof.is_unsupported_type:
+            excluded_cols.append(col_str)
+            reason = f"Unsupported nested/complex object dtype in column '{col_str}' excluded safely from forecasting features."
+            excluded_reasons[col_str] = reason
+            validation_warnings.append(reason)
+            _record_role(col_str, "categorical_predictor", "unsupported_object", 0.90, reason, column_role_override="excluded_unsupported_type")
             continue
 
         # 6. Geographic Columns
-        is_geo = any(clean == kw or clean_no_sep == kw.replace("_", "") for kw in GEOGRAPHIC_KEYWORDS) or any(
-            kw in clean for kw in ("country", "state", "city", "region", "district", "location", "zone")
+        is_geo = (
+            llm_role == "geographic"
+            or any(clean == kw or clean_no_sep == kw.replace("_", "") for kw in GEOGRAPHIC_KEYWORDS)
+            or any(kw in clean for kw in ("country", "state", "city", "region", "district", "location", "zone"))
         )
         if is_geo:
             geographic_cols.append(col_str)
-            column_roles[col_str] = "geographic"
-            # Map common geographic names to canonical equivalents
+            _record_role(
+                col_str,
+                "geographic",
+                llm_family or "geography",
+                llm_conf if llm_role == "geographic" else 0.90,
+                llm_reason or "Geographic location/region attribute",
+                requires_confirmation=llm_req_conf if llm_role == "geographic" else False,
+                validation_status=llm_val_status if llm_role == "geographic" else "validated",
+            )
             if clean in {"city", "town", "city_name"} and "city" not in canonical_mapping.values():
                 canonical_mapping[col_str] = "city"
                 reverse_mapping["city"] = col_str
@@ -1539,12 +2139,25 @@ def discover_features_and_resolve_schema(
                 reverse_mapping["region"] = col_str
             continue
 
-        # 7. Entity Identifiers
-        is_entity = any(clean == kw or clean_no_sep == kw.replace("_", "") for kw in ENTITY_ID_KEYWORDS)
+        # 7. Entity Identifiers (NEVER allowed into predictors or targets)
+        is_entity = (
+            llm_role == "identifier"
+            or any(clean == kw or clean_no_sep == kw.replace("_", "") for kw in ENTITY_ID_KEYWORDS)
+            or any(clean.endswith(sfx) for sfx in ("_id", "_no", "_key", "_sku"))
+        )
         if is_entity:
             entity_cols.append(col_str)
-            column_roles[col_str] = "entity_id"
-            if clean in {"store_id", "store", "store_code"} and "store_id" not in canonical_mapping.values():
+            excluded_reasons.setdefault(col_str, "Entity identifier excluded from model predictors.")
+            _record_role(
+                col_str,
+                "identifier",
+                llm_family or ("store_identifier" if any(k in clean for k in ("store", "outlet", "branch")) else "entity_identifier"),
+                llm_conf if llm_role == "identifier" else 0.90,
+                llm_reason or "Entity/grouping identifier column excluded from forecasting predictors",
+                requires_confirmation=llm_req_conf if llm_role == "identifier" else False,
+                validation_status=llm_val_status if llm_role == "identifier" else "validated",
+            )
+            if clean in {"store_id", "store", "store_code", "outlet_id", "outlet", "branch_id"} and "store_id" not in canonical_mapping.values():
                 canonical_mapping[col_str] = "store_id"
                 reverse_mapping["store_id"] = col_str
             elif clean in {"product_id", "item_id", "sku", "product"} and "product_id" not in canonical_mapping.values():
@@ -1552,27 +2165,139 @@ def discover_features_and_resolve_schema(
                 reverse_mapping["product_id"] = col_str
             continue
 
-        # 8. Numeric Predictors
+        # 8a. Weather Exogenous Predictors (retained in numeric_columns/categorical_columns for ML)
+        is_weather = (
+            llm_role == "weather"
+            or any(clean == kw or clean_no_sep == kw.replace("_", "") for kw in WEATHER_KEYWORDS)
+            or bool(clean_tokens & {"temp", "temperature", "humidity", "wind", "rain", "rainfall", "precip", "irradiance", "solar"})
+        )
+        if is_weather:
+            if prof.is_numeric:
+                numeric_cols.append(col_str)
+            elif not (prof.unique_ratio > 0.85 and n_rows > 30):
+                categorical_cols.append(col_str)
+            _record_role(
+                col_str,
+                "weather",
+                llm_family or "weather_climate",
+                llm_conf if llm_role == "weather" else 0.90,
+                llm_reason or "Weather/climate exogenous predictor",
+                requires_confirmation=llm_req_conf if llm_role == "weather" else False,
+                validation_status=llm_val_status if llm_role == "weather" else "validated",
+            )
+            continue
+
+        # 8b. Calendar / Event Predictors (retained in numeric_columns/categorical_columns for ML)
+        is_calendar = (
+            llm_role == "calendar"
+            or any(clean == kw or clean_no_sep == kw.replace("_", "") for kw in CALENDAR_KEYWORDS)
+            or any(kw in clean for kw in ("holiday", "weekend", "weekday", "season", "payday"))
+        )
+        if is_calendar:
+            if prof.is_numeric:
+                numeric_cols.append(col_str)
+            elif not (prof.unique_ratio > 0.85 and n_rows > 30):
+                categorical_cols.append(col_str)
+            _record_role(
+                col_str,
+                "calendar",
+                llm_family or "calendar_holiday",
+                llm_conf if llm_role == "calendar" else 0.90,
+                llm_reason or "Calendar/holiday exogenous predictor",
+                requires_confirmation=llm_req_conf if llm_role == "calendar" else False,
+                validation_status=llm_val_status if llm_role == "calendar" else "validated",
+            )
+            continue
+
+        # 8c. Numeric Predictors
         if prof.is_numeric:
             numeric_cols.append(col_str)
-            column_roles[col_str] = "numeric_predictor"
-            # Common retail predictor mapping
+            _record_role(
+                col_str,
+                "numeric_predictor",
+                llm_family or ("price_cost" if clean in PRICE_KEYWORDS else "generic_numeric"),
+                llm_conf if llm_role == "numeric_predictor" else 0.85,
+                llm_reason or "Numeric exogenous forecasting predictor",
+                requires_confirmation=llm_req_conf if llm_role == "numeric_predictor" else False,
+                validation_status=llm_val_status if llm_role == "numeric_predictor" else "validated",
+            )
             if clean in {"price", "unit_price", "base_price", "selling_price", "base_price_inr"}:
                 canonical_mapping[col_str] = "price"
                 reverse_mapping["price"] = col_str
             continue
 
-        # 9. Categorical Predictors
+        # 9. Categorical Predictors (with high-uniqueness governance exclusion)
         if prof.unique_ratio > 0.85 and n_rows > 30 and col_str not in geographic_cols:
             excluded_cols.append(col_str)
-            excluded_reasons[col_str] = "High uniqueness text/identifier excluded to prevent overfitting."
-            column_roles[col_str] = "excluded_high_cardinality"
+            reason = "High uniqueness text/identifier excluded to prevent overfitting."
+            excluded_reasons[col_str] = reason
+            _record_role(col_str, "identifier", "high_cardinality_text", 0.85, reason, column_role_override="excluded_high_cardinality")
         else:
             categorical_cols.append(col_str)
-            column_roles[col_str] = "categorical_predictor"
+            _record_role(
+                col_str,
+                "categorical_predictor",
+                llm_family or "generic_categorical",
+                llm_conf if llm_role == "categorical_predictor" else 0.80,
+                llm_reason or "Categorical exogenous predictor",
+                requires_confirmation=llm_req_conf if llm_role == "categorical_predictor" else False,
+                validation_status=llm_val_status if llm_role == "categorical_predictor" else "validated",
+            )
             if clean in {"category", "product_category"} and "category" not in canonical_mapping.values():
                 canonical_mapping[col_str] = "category"
                 reverse_mapping["category"] = col_str
+
+    # Preserve rejected LLM mapping audit entries separately without letting them enter active pipeline roles
+    for rej_col, rej_info in llm_rejected_roles.items():
+        if rej_col in semantic_mappings:
+            semantic_mappings[rej_col]["llm_suggestion_rejected"] = rej_info
+
+    # 5c. Infinite, Outlier, and Mixed-Type Data Quality Warnings & Summary
+    inf_counts = {c: p.inf_count for c, p in profiles.items() if p.inf_count > 0}
+    outlier_counts = {c: p.outlier_count for c, p in profiles.items() if p.outlier_count > 0}
+    mixed_type_cols = [c for c, p in profiles.items() if p.is_mixed_type]
+    unsupported_type_cols = [c for c, p in profiles.items() if p.is_unsupported_type]
+
+    if inf_counts:
+        for col_inf, cnt_inf in inf_counts.items():
+            validation_warnings.append(
+                f"Column '{col_inf}' contains {cnt_inf} infinite (+/-inf) value(s); they will be treated as missing during cleaning."
+            )
+        actionable_hints.append("Inspect infinite (+/-inf) sensor or ratio readings before forecasting.")
+
+    if selected_target and selected_target in outlier_counts:
+        out_cnt = outlier_counts[selected_target]
+        validation_warnings.append(
+            f"Target column '{selected_target}' contains {out_cnt} statistical outlier(s) (IQR 1.5x rule); genuine peaks are preserved unless configured otherwise."
+        )
+
+    if mixed_type_cols:
+        validation_warnings.append(
+            f"Mixed numeric/string values detected in column(s): {', '.join(mixed_type_cols[:6])}. Non-numeric tokens will be handled safely."
+        )
+        actionable_hints.append(f"Standardize mixed numeric/text entries in: {', '.join(mixed_type_cols[:4])}.")
+
+    data_quality_summary = {
+        "raw_rows": n_rows,
+        "raw_columns": n_cols,
+        "exact_duplicate_rows": exact_duplicate_rows,
+        "duplicate_column_actions": list(comp_meta.get("duplicate_column_actions", [])),
+        "normalized_column_collisions": normalized_collisions,
+        "invalid_timestamp_count": temporal_info["invalid_timestamp_count"],
+        "invalid_timestamp_ratio": temporal_info["invalid_timestamp_ratio"],
+        "duplicate_timestamp_count": dup_ts,
+        "unique_timestamps": unique_ts,
+        "is_chronological": is_chronological,
+        "temporal_frequency": temporal_freq,
+        "temporal_regularity_ratio": temporal_info["regularity_ratio"],
+        "temporal_gap_count": temporal_info["gap_count"],
+        "is_irregular_frequency": temporal_info["is_irregular"],
+        "infinite_value_counts": inf_counts,
+        "outlier_counts": outlier_counts,
+        "mixed_type_columns": mixed_type_cols,
+        "unsupported_type_columns": unsupported_type_cols,
+        "missing_cells_by_column": {c: p.missing_count for c, p in profiles.items() if p.missing_count > 0},
+    }
 
     # Apply explicit mapping overrides if provided
     if explicit_mapping and isinstance(explicit_mapping, dict):
@@ -1675,4 +2400,8 @@ def discover_features_and_resolve_schema(
         allow_aggregate=allow_aggregate,
         aggregation_disabled_reason=aggregation_disabled_reason,
         synthetic_time_parts=synth_parts,
+        semantic_mappings=semantic_mappings,
+        confirmation_required_columns=confirmation_required_columns,
+        data_quality_summary=data_quality_summary,
+        actionable_hints=list(dict.fromkeys(actionable_hints)),
     )

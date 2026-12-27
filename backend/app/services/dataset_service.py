@@ -595,7 +595,8 @@ def _schema_issues(
         missing.append(f"{domain} target column")
 
     if missing:
-        issues.append({"type": "missing_required_columns", "columns": missing})
+        detail_msg = " ".join(schema_res.validation_issues) if schema_res.validation_issues else f"Missing required columns: {', '.join(missing)}."
+        issues.append({"type": "missing_required_columns", "columns": missing, "message": detail_msg})
     elif not schema_res.is_valid:
         for err in schema_res.validation_issues:
             issues.append({"type": "invalid_schema", "message": err})
@@ -609,11 +610,16 @@ def _schema_issues(
         "target_candidate_details": schema_res.target_candidates,
         "time_candidates": schema_res.time_candidates,
         "temporal_frequency": schema_res.temporal_frequency,
+        "is_chronological": getattr(schema_res, "is_chronological", False),
         "unique_timestamps": schema_res.unique_timestamps,
         "duplicate_timestamps": schema_res.duplicate_timestamps,
         "is_ambiguous_target": schema_res.is_ambiguous_target,
         "ambiguous_targets": schema_res.ambiguous_targets,
         "column_roles": schema_res.column_roles,
+        "semantic_mappings": getattr(schema_res, "semantic_mappings", {}),
+        "confirmation_required_columns": getattr(schema_res, "confirmation_required_columns", []),
+        "data_quality_summary": getattr(schema_res, "data_quality_summary", {}),
+        "actionable_hints": getattr(schema_res, "actionable_hints", []),
         "predictors": list(schema_res.numeric_columns) + list(schema_res.categorical_columns),
         "numeric_columns": schema_res.numeric_columns,
         "categorical_columns": schema_res.categorical_columns,
@@ -658,7 +664,10 @@ def validate_dataset(dataset: Dataset, payload: object) -> tuple[DatasetValidati
         else:
             frame = _read_dataset(path, _extension(dataset.filename))
             missing_summary = {str(column): int(count) for column, count in frame.isna().sum().items()}
-            duplicate_rows = int(frame.duplicated().sum())
+            try:
+                duplicate_rows = int(frame.duplicated().sum())
+            except TypeError:
+                duplicate_rows = 0
             issues, schema_meta = _schema_issues(
                 frame,
                 dataset.domain,
@@ -688,9 +697,21 @@ def validate_dataset(dataset: Dataset, payload: object) -> tuple[DatasetValidati
         db.session.rollback()
         raise DatasetError("Unable to save validation results", 500) from exc
 
-    logs = ["Schema check passed"] if valid else ["Schema validation failed"]
+    if valid:
+        logs = ["Schema check passed"]
+    else:
+        logs = ["Schema validation failed"]
+        for item in issues:
+            msg = item.get("message")
+            if msg:
+                logs.append(msg)
+            elif item.get("columns"):
+                logs.append(f"Missing required columns: {', '.join(item['columns'])}.")
     if schema_meta.get("is_ambiguous_target"):
         logs.append(f"Multiple candidate targets detected: {schema_meta['ambiguous_targets']}. Confirm target selection if needed.")
+    for hint in schema_meta.get("actionable_hints", []):
+        if hint not in logs:
+            logs.append(f"Hint: {hint}")
     logs.extend(f"{count} missing values flagged in {column}" for column, count in missing_summary.items() if count)
     return validation, {
         "dataset_id": dataset.dataset_id,

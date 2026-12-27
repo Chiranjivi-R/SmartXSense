@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import numpy as np
 import pandas as pd
 from .calendar_features import add_region_calendar_features
 
@@ -31,10 +32,17 @@ def clean_timestamp_and_target(frame: pd.DataFrame, target: str) -> tuple[pd.Dat
     else:
         result["timestamp"] = pd.to_datetime(parsed_ts, errors="coerce", utc=True)
 
-    result[target] = to_numeric_clean(result[target])
+    result[target] = to_numeric_clean(result[target]).replace([np.inf, -np.inf], np.nan)
+    for num_col in result.select_dtypes(include="number").columns:
+        if num_col != target and np.isinf(result[num_col].to_numpy(dtype="float64", na_value=np.nan)).any():
+            result[num_col] = result[num_col].replace([np.inf, -np.inf], np.nan)
     before = len(result)
     result = result.dropna(subset=["timestamp", target])
-    result = result.drop_duplicates().sort_values("timestamp", kind="stable").reset_index(drop=True)
+    try:
+        result = result.drop_duplicates()
+    except TypeError:
+        pass
+    result = result.sort_values("timestamp", kind="stable").reset_index(drop=True)
     if result.empty:
         raise PreprocessingError("No valid timestamp and numeric target rows remain after cleaning")
     return result, before - len(result)

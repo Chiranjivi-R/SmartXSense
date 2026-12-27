@@ -68,6 +68,14 @@ import {
   parseApplicabilityDetails,
   formatUserFacingError,
 } from '../../utils/applicabilityPresentation';
+import {
+  buildConfirmationTargetOptions,
+  buildConfirmationTimeOptions,
+  evaluateForecastReadiness,
+  formatFrequencyAndChronology,
+  shouldRequireMappingConfirmation,
+  summarizeSemanticMappings,
+} from '../../utils/datasetGovernance';
 
 const COLORS = {
   primary: THEME.accent.primaryLight,
@@ -585,6 +593,8 @@ export default function ForecastDashboard({
   const [uploadProcess, setUploadProcess] = useState(null);
   const [uploadTargetConfirmation, setUploadTargetConfirmation] = useState(null);
   const [selectedUploadTarget, setSelectedUploadTarget] = useState('');
+  const [selectedUploadTimeCol, setSelectedUploadTimeCol] = useState('');
+  const [showManualMappingEditor, setShowManualMappingEditor] = useState(false);
 
   // Persistent Dataset Registry State
   const [datasetsList, setDatasetsList] = useState([]);
@@ -597,6 +607,7 @@ export default function ForecastDashboard({
   const [profileLoading, setProfileLoading] = useState(false);
   const [profileError, setProfileError] = useState(null);
   const [selectedTargetOverride, setSelectedTargetOverride] = useState(null);
+  const [confirmedMappings, setConfirmedMappings] = useState({});
 
   // Geographic Scope State
   const [geoMeta, setGeoMeta] = useState(null);
@@ -613,6 +624,32 @@ export default function ForecastDashboard({
   const domainRequestToken = useRef(0);
   const datasetSessionCache = useRef({});
   const locationForecastCache = useRef({});
+  const confirmedMappingsRef = useRef({});
+
+  const activeDatasetEntry = datasetsList.find((d) => d.dataset_id === selectedDatasetId) || null;
+  const forecastReadiness = evaluateForecastReadiness({
+    activeDataset: activeDatasetEntry,
+    selectedDatasetId,
+    datasetProfile,
+    uploadValidation,
+    uploadTargetConfirmation,
+    selectedTargetOverride,
+    confirmedMappings,
+  });
+
+  const recordConfirmedMapping = (datasetId, mapping = {}) => {
+    if (!datasetId) return;
+    const prev = confirmedMappingsRef.current[datasetId] || {};
+    const next = {
+      target: mapping.target !== undefined ? mapping.target : prev.target,
+      timeColumn: mapping.timeColumn !== undefined ? mapping.timeColumn : prev.timeColumn,
+    };
+    confirmedMappingsRef.current = { ...confirmedMappingsRef.current, [datasetId]: next };
+    setConfirmedMappings(confirmedMappingsRef.current);
+    if (next.target && datasetId === selectedDatasetId) {
+      setSelectedTargetOverride(next.target);
+    }
+  };
 
   const loadDatasets = async (targetDomain = domain, autoSelectId = null) => {
     setDatasetsLoading(true);
@@ -650,17 +687,20 @@ export default function ForecastDashboard({
       setDatasetProfile(null);
       return;
     }
+    const persistedTarget = targetOverride || confirmedMappingsRef.current[dsId]?.target || null;
     setProfileLoading(true);
     setProfileError(null);
     try {
       const res = await profileDataset({
         datasetId: dsId,
         domain: targetDomain,
-        target: targetOverride,
+        target: persistedTarget,
         accessToken,
       });
       setDatasetProfile(res);
-      if (res?.selected_target && !targetOverride) {
+      if (persistedTarget) {
+        setSelectedTargetOverride(persistedTarget);
+      } else if (res?.selected_target) {
         setSelectedTargetOverride(res.selected_target);
       }
     } catch (err) {
@@ -767,7 +807,11 @@ export default function ForecastDashboard({
   const handleDomainSwitch = async (newDomain) => {
     if (!['retail', 'electricity'].includes(newDomain)) return;
     domainRequestToken.current += 1;
+    autoCompareAttemptedKey.current = null;
+    compareInFlightRef.current = false;
     setDomain(newDomain);
+    setSelectedDatasetId(null);
+    setDatasetsList([]);
     setModel('auto_select');
     setUploadDomain(newDomain);
     setGeoFilters({ country: '', state: '', district: '', region: '', city: '', location: '' });
@@ -784,6 +828,7 @@ export default function ForecastDashboard({
     setFutureModel('random_forest');
     setFutureHorizon(FUTURE_HORIZON_PRESETS[newDomain]?.[0] || 7);
     setCustomFeaturesDir(null);
+    setSelectedTargetOverride(null);
 
     if (typeof onDomainChange === 'function') {
       onDomainChange(newDomain);
@@ -826,6 +871,7 @@ export default function ForecastDashboard({
       setSelectedDatasetId(selectedId);
       setModel(modelOverride || cachedSession.model || targetModel);
       setCustomFeaturesDir(null);
+      setSelectedTargetOverride(confirmedMappingsRef.current[selectedId]?.target || null);
       setGeoMeta(cachedSession.geoMeta);
       setForecastData(cachedSession.forecastData);
       setCompareData(cachedSession.compareData);
@@ -848,6 +894,7 @@ export default function ForecastDashboard({
     setSelectedDatasetId(selectedId);
     setModel(targetModel);
     setCustomFeaturesDir(null);
+    setSelectedTargetOverride(confirmedMappingsRef.current[selectedId]?.target || null);
     setGeoMeta(null);
     setForecastData(null);
     setCompareData(null);
@@ -1097,6 +1144,21 @@ export default function ForecastDashboard({
     const activeGeo = overrideGeoFilters !== undefined ? overrideGeoFilters : geoFilters;
     const activeLoc = overrideLocation !== undefined ? overrideLocation : selectedLocation;
     const activeGeoMeta = overrideGeoMeta !== undefined ? overrideGeoMeta : geoMeta;
+    const targetDsEntry = datasetsList.find((d) => d.dataset_id === activeDatasetId) || null;
+    const readiness = evaluateForecastReadiness({
+      activeDataset: targetDsEntry,
+      selectedDatasetId: activeDatasetId,
+      datasetProfile: datasetProfile && (!datasetProfile.dataset_id || datasetProfile.dataset_id === activeDatasetId) ? datasetProfile : null,
+      uploadValidation,
+      uploadTargetConfirmation,
+      selectedTargetOverride,
+      confirmedMappings: confirmedMappingsRef.current,
+    });
+    if (!readiness.canForecast) {
+      setForecastError(readiness.blockingReason || 'Dataset is not ready for forecasting.');
+      return;
+    }
+    const effectiveTarget = confirmedMappingsRef.current[activeDatasetId]?.target || selectedTargetOverride;
 
     if (primaryTab === 'datasets' || primaryTab === 'history') {
       handlePrimaryTabSwitch('workspace');
@@ -1124,7 +1186,7 @@ export default function ForecastDashboard({
           compResult = await compareModels({
             domain: targetDomain,
             datasetId: activeDatasetId,
-            target: selectedTargetOverride,
+            target: effectiveTarget,
             location: activeLoc || undefined,
             geoFilters: activeGeo,
             featuresDir: activeFeaturesDir,
@@ -1164,7 +1226,7 @@ export default function ForecastDashboard({
         domain: targetDomain,
         model: actualModel,
         datasetId: activeDatasetId,
-        target: selectedTargetOverride,
+        target: effectiveTarget,
         location: activeLoc || undefined,
         geoFilters: activeGeo,
         featuresDir: activeFeaturesDir,
@@ -1237,7 +1299,11 @@ export default function ForecastDashboard({
   // Model comparison runner
   const handleCompareModels = async (force = false) => {
     if (!force && compareInFlightRef.current) return;
+    if (!selectedDatasetId) return;
     const activeDs = datasetsList.find((d) => d.dataset_id === selectedDatasetId);
+    if (activeDs && activeDs.domain && activeDs.domain.toLowerCase() !== domain.toLowerCase()) {
+      return;
+    }
     if (activeDs && !isDatasetAvailable(activeDs)) {
       setCompareError(
         activeDs.unavailable_reason
@@ -1247,6 +1313,7 @@ export default function ForecastDashboard({
     }
     if (force) {
       autoCompareAttemptedKey.current = `${domain}::${selectedDatasetId || ''}::${selectedLocation || '__all__'}::${selectedTargetOverride || ''}`;
+      setCompareData(null);
     }
     handleTabSwitch('comparison');
     const requestToken = domainRequestToken.current;
@@ -1288,9 +1355,11 @@ export default function ForecastDashboard({
   // if only 0 or 1 candidate model is currently populated (e.g. after a single-model run).
   useEffect(() => {
     if (primaryTab !== 'workspace' || workspaceSubView !== 'comparison') return;
-    if (!selectedDatasetId || compareLoading || forecastLoading || compareInFlightRef.current) return;
+    if (!selectedDatasetId || datasetsLoading || compareLoading || forecastLoading || compareInFlightRef.current) return;
     const activeDs = datasetsList.find((d) => d.dataset_id === selectedDatasetId);
-    if (activeDs && !isDatasetAvailable(activeDs)) return;
+    if (!activeDs) return;
+    if (activeDs.domain && activeDs.domain.toLowerCase() !== domain.toLowerCase()) return;
+    if (!isDatasetAvailable(activeDs)) return;
 
     const rankingCount = Array.isArray(compareData?.ranking) ? compareData.ranking.length : 0;
     if (rankingCount >= 2) return;
@@ -1305,6 +1374,7 @@ export default function ForecastDashboard({
     workspaceSubView,
     selectedDatasetId,
     domain,
+    datasetsLoading,
     selectedLocation,
     selectedTargetOverride,
     compareData,
@@ -1351,10 +1421,15 @@ export default function ForecastDashboard({
 
   const handleRunFutureForecast = async () => {
     const requestToken = domainRequestToken.current;
+    if (!forecastReadiness.canForecast) {
+      setFutureError(forecastReadiness.blockingReason || 'Dataset is not ready for forecasting.');
+      return;
+    }
     if (!isFutureModelSupported) {
       setFutureError(`Future forecasting is not currently supported for model ${futureModel}.`);
       return;
     }
+    const effectiveTarget = confirmedMappingsRef.current[selectedDatasetId]?.target || selectedTargetOverride;
     setFutureLoading(true);
     setFutureError(null);
     try {
@@ -1362,7 +1437,7 @@ export default function ForecastDashboard({
         domain,
         model: futureModel,
         datasetId: selectedDatasetId,
-        target: selectedTargetOverride,
+        target: effectiveTarget,
         location: selectedLocation || undefined,
         geoFilters,
         horizon: Number(futureHorizon),
@@ -1382,6 +1457,7 @@ export default function ForecastDashboard({
 
   const handleUseDemoDataset = () => {
     setCustomFeaturesDir(null);
+    setSelectedTargetOverride(null);
     setUploadInfo(null);
     setUploadValidation(null);
     setUploadProcess(null);
@@ -1394,9 +1470,14 @@ export default function ForecastDashboard({
     handleRunForecast(model, domain, demoId);
   };
 
-  const finalizePreparedUpload = async (processed, datasetId, targetDomain) => {
+  const finalizePreparedUpload = async (processed, datasetId, targetDomain, confirmedMapping = null) => {
     setUploadProcess(processed);
     setUploadTargetConfirmation(null);
+    setShowManualMappingEditor(false);
+
+    if (confirmedMapping && (confirmedMapping.target || confirmedMapping.timeColumn)) {
+      recordConfirmedMapping(datasetId, confirmedMapping);
+    }
 
     if (!processed.features_ready || !processed.features_dir) {
       throw new Error(
@@ -1414,17 +1495,9 @@ export default function ForecastDashboard({
     await handleDatasetChange(datasetId, targetDomain, 'auto_select');
   };
 
-  const buildCandidateList = (validationObj, errErrorsObj) => {
-    const details = validationObj?.target_candidate_details || errErrorsObj?.target_candidates;
-    if (Array.isArray(details) && details.length > 0 && typeof details[0] === 'object') {
-      return details;
-    }
-    const rawNames = errErrorsObj?.ambiguous_targets || validationObj?.ambiguous_targets || validationObj?.target_candidates || [];
-    return rawNames.map((n) => ({ name: String(n), confidence: null, reason: 'Plausible numeric forecasting target', sample_values: [] }));
-  };
-
-  const handleConfirmUploadTarget = async (confirmedTarget) => {
+  const handleConfirmUploadTarget = async (confirmedTarget, confirmedTimeCol = selectedUploadTimeCol) => {
     if (!uploadTargetConfirmation?.datasetId || !confirmedTarget) return;
+    const chosenTime = confirmedTimeCol || uploadTargetConfirmation.timeColumn || undefined;
     setUploadLoading(true);
     setUploadError(null);
     try {
@@ -1434,16 +1507,24 @@ export default function ForecastDashboard({
         domain: uploadTargetConfirmation.domain,
         accessToken: token,
         target: confirmedTarget,
-        timeColumn: uploadTargetConfirmation.timeColumn,
+        timeColumn: chosenTime,
       });
       setUploadValidation(revalidated);
+      if (revalidated?.is_valid === false) {
+        const logDetail = revalidated.explanation || (revalidated.validation_logs || []).join(' ');
+        setUploadError(logDetail || 'Selected timestamp/target mapping failed schema validation.');
+        return;
+      }
       const processed = await preprocessDataset({
         datasetId: uploadTargetConfirmation.datasetId,
         accessToken: token,
         target: confirmedTarget,
-        timeColumn: uploadTargetConfirmation.timeColumn,
+        timeColumn: chosenTime,
       });
-      await finalizePreparedUpload(processed, uploadTargetConfirmation.datasetId, uploadTargetConfirmation.domain);
+      await finalizePreparedUpload(processed, uploadTargetConfirmation.datasetId, uploadTargetConfirmation.domain, {
+        target: confirmedTarget,
+        timeColumn: chosenTime,
+      });
     } catch (err) {
       console.error('Target confirmation preprocessing error:', err);
       setUploadError(err.message || 'Unable to preprocess dataset with selected target.');
@@ -1464,7 +1545,11 @@ export default function ForecastDashboard({
     setUploadProcess(null);
     setUploadTargetConfirmation(null);
     setSelectedUploadTarget('');
+    setSelectedUploadTimeCol('');
+    setShowManualMappingEditor(false);
     let uploadedDatasetId = null;
+    let uploadedFilename = uploadFile?.name || 'Dataset';
+    let uploadedColumns = [];
     let currentValidation = null;
     try {
       if (!accessToken) throw new Error('Please sign in with a Data Scientist or Admin account to upload a dataset.');
@@ -1475,12 +1560,14 @@ export default function ForecastDashboard({
         accessToken: token,
       });
       uploadedDatasetId = uploaded.dataset_id;
+      uploadedFilename = uploaded.filename || uploadedFilename;
       const detail = await getDatasetDetail({
         datasetId: uploaded.dataset_id,
         accessToken: token,
         previewRows: 5,
       });
-      setUploadInfo({ ...uploaded, columns: detail.columns, preview: detail.preview });
+      uploadedColumns = Array.isArray(detail.columns) ? detail.columns : [];
+      setUploadInfo({ ...uploaded, columns: uploadedColumns, preview: detail.preview });
 
       const validation = await validateDataset({
         datasetId: uploaded.dataset_id,
@@ -1493,23 +1580,33 @@ export default function ForecastDashboard({
       if (validation.is_valid === false) {
         const logDetail = validation.explanation || (validation.validation_logs || []).join(' ');
         setUploadError(
-          `${logDetail || 'Dataset validation failed.'} Ensure your file contains a valid timestamp column (e.g. Date, Datetime, or Year+Date) and a varying numeric target column.`,
+          `${logDetail || 'Dataset validation failed.'}`,
         );
         return;
       }
 
-      if (validation.is_ambiguous_target && !selectedUploadTarget) {
-        const candidates = buildCandidateList(validation, null);
+      const confCheck = shouldRequireMappingConfirmation(validation, null);
+      if (confCheck.required) {
+        const candidates = buildConfirmationTargetOptions(validation, null);
+        const timeOptions = buildConfirmationTimeOptions(validation, uploadedColumns);
         const defaultChoice = candidates[0]?.name || validation.ambiguous_targets?.[0] || validation.target || '';
+        const defaultTime = validation.time_column || timeOptions[0]?.name || '';
         setSelectedUploadTarget(defaultChoice);
+        setSelectedUploadTimeCol(defaultTime);
         setUploadTargetConfirmation({
           datasetId: uploaded.dataset_id,
           domain: uploadDomain,
           filename: uploaded.filename,
-          timeColumn: validation.time_column,
+          timeColumn: defaultTime,
+          timeOptions,
           predictors: validation.predictors || [],
           candidates,
-          actionableHint: 'Multiple plausible numeric target variables were detected. Please confirm which variable to forecast before feature generation.',
+          needsTargetConfirmation: confCheck.needsTargetConfirmation,
+          needsTimeConfirmation: confCheck.needsTimeConfirmation,
+          warnings: validation.validation_warnings || [],
+          actionableHints: validation.actionable_hints || [],
+          actionableHint: confCheck.reasons[0]
+            || 'Multiple plausible numeric target variables were detected. Please confirm which variable to forecast before feature generation.',
         });
         return;
       }
@@ -1517,23 +1614,35 @@ export default function ForecastDashboard({
       const processed = await preprocessDataset({
         datasetId: uploaded.dataset_id,
         accessToken: token,
-        target: selectedUploadTarget || undefined,
+        target: validation.target || undefined,
+        timeColumn: validation.time_column || undefined,
       });
-      await finalizePreparedUpload(processed, uploaded.dataset_id, uploadDomain);
+      await finalizePreparedUpload(processed, uploaded.dataset_id, uploadDomain, {
+        target: validation.target || undefined,
+        timeColumn: validation.time_column || undefined,
+      });
     } catch (err) {
       console.error('Upload pipeline error:', err);
       const errData = err.raw?.errors || err.errors;
       if (errData?.requires_target_selection && uploadedDatasetId) {
-        const candidates = buildCandidateList(currentValidation, errData);
+        const candidates = buildConfirmationTargetOptions(currentValidation, errData);
+        const timeOptions = buildConfirmationTimeOptions(currentValidation, uploadedColumns);
         const defaultChoice = candidates[0]?.name || errData.ambiguous_targets?.[0] || '';
+        const defaultTime = errData.time_column || currentValidation?.time_column || timeOptions[0]?.name || '';
         setSelectedUploadTarget(defaultChoice);
+        setSelectedUploadTimeCol(defaultTime);
         setUploadTargetConfirmation({
           datasetId: uploadedDatasetId,
           domain: uploadDomain,
-          filename: uploadInfo?.filename || uploadFile?.name || 'Dataset',
-          timeColumn: errData.time_column || currentValidation?.time_column,
+          filename: uploadedFilename,
+          timeColumn: defaultTime,
+          timeOptions,
           predictors: errData.predictors || currentValidation?.predictors || [],
           candidates,
+          needsTargetConfirmation: true,
+          needsTimeConfirmation: false,
+          warnings: currentValidation?.validation_warnings || [],
+          actionableHints: currentValidation?.actionable_hints || [],
           actionableHint: errData.actionable_hint || 'Select your preferred target column below and confirm to prepare features.',
         });
         setUploadError(null);
@@ -1756,20 +1865,21 @@ export default function ForecastDashboard({
           <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
             <button
               onClick={() => handleRunForecast(model, domain)}
-              disabled={forecastLoading || compareLoading}
+              disabled={forecastLoading || compareLoading || !forecastReadiness.canForecast}
+              title={!forecastReadiness.canForecast ? forecastReadiness.blockingReason : undefined}
               style={{
                 ...STYLES.btnPrimary,
                 padding: '9px 18px',
-                cursor: forecastLoading ? 'not-allowed' : 'pointer',
-                opacity: forecastLoading ? 0.7 : 1,
+                cursor: forecastLoading || compareLoading || !forecastReadiness.canForecast ? 'not-allowed' : 'pointer',
+                opacity: forecastLoading || !forecastReadiness.canForecast ? 0.55 : 1,
               }}
             >
               <><Play size={14} fill="currentColor" /><span>{forecastLoading ? "Generating Forecast..." : "Run Forecast"}</span></>
             </button>
             <button
               onClick={() => handleRunForecast(model, domain, undefined, true)}
-              disabled={forecastLoading || compareLoading}
-              title="Force fresh model retraining and update artifact"
+              disabled={forecastLoading || compareLoading || !forecastReadiness.canForecast}
+              title={!forecastReadiness.canForecast ? forecastReadiness.blockingReason : "Force fresh model retraining and update artifact"}
               style={{
                 background: 'transparent',
                 color: COLORS.text.secondary,
@@ -1778,7 +1888,8 @@ export default function ForecastDashboard({
                 padding: '10px 14px',
                 fontSize: 13,
                 fontWeight: 600,
-                cursor: forecastLoading || compareLoading ? 'not-allowed' : 'pointer',
+                cursor: forecastLoading || compareLoading || !forecastReadiness.canForecast ? 'not-allowed' : 'pointer',
+                opacity: !forecastReadiness.canForecast ? 0.55 : 1,
                 transition: 'all 0.2s',
               }}
             >
@@ -1786,7 +1897,8 @@ export default function ForecastDashboard({
             </button>
             <button
               onClick={handleCompareModels}
-              disabled={compareLoading}
+              disabled={compareLoading || !forecastReadiness.canForecast}
+              title={!forecastReadiness.canForecast ? forecastReadiness.blockingReason : undefined}
               style={{
                 background: 'transparent',
                 color: COLORS.primary,
@@ -1795,7 +1907,8 @@ export default function ForecastDashboard({
                 padding: '10px 20px',
                 fontSize: 14,
                 fontWeight: 700,
-                cursor: compareLoading ? 'not-allowed' : 'pointer',
+                cursor: compareLoading || !forecastReadiness.canForecast ? 'not-allowed' : 'pointer',
+                opacity: !forecastReadiness.canForecast ? 0.55 : 1,
                 transition: 'all 0.2s',
               }}
             >
@@ -1803,6 +1916,12 @@ export default function ForecastDashboard({
             </button>
           </div>
         </div>
+
+        {!forecastReadiness.canForecast && forecastReadiness.blockingReason && (
+          <div style={{ background: `${COLORS.warning}16`, border: `1px solid ${COLORS.warning}55`, borderRadius: 10, padding: '10px 14px', color: '#fcd34d', fontSize: 12, lineHeight: 1.5 }}>
+            <strong>Forecasting Paused Until Resolved:</strong> {forecastReadiness.blockingReason}
+          </div>
+        )}
 
         {/* Form Controls */}
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 16 }}>
@@ -2873,10 +2992,11 @@ export default function ForecastDashboard({
           <div style={{ display: 'flex', alignItems: 'flex-end' }}>
             <button
               onClick={handleRunFutureForecast}
-              disabled={futureLoading || !isFutureModelSupported}
+              disabled={futureLoading || !isFutureModelSupported || !forecastReadiness.canForecast}
+              title={!forecastReadiness.canForecast ? forecastReadiness.blockingReason : undefined}
               style={{
                 width: '100%',
-                background: futureLoading || !isFutureModelSupported
+                background: futureLoading || !isFutureModelSupported || !forecastReadiness.canForecast
                   ? COLORS.bg.border
                   : THEME.semantic.warning,
                 color: '#fff',
@@ -2885,7 +3005,7 @@ export default function ForecastDashboard({
                 padding: '12px 18px',
                 fontSize: 14,
                 fontWeight: 700,
-                cursor: futureLoading || !isFutureModelSupported ? 'not-allowed' : 'pointer',
+                cursor: futureLoading || !isFutureModelSupported || !forecastReadiness.canForecast ? 'not-allowed' : 'pointer',
               }}
             >
               {futureLoading ? 'Generating Future Forecast...' : 'Run Future Forecast'}
@@ -3573,38 +3693,64 @@ export default function ForecastDashboard({
                   <div style={{ background: COLORS.bg.card, padding: 10, borderRadius: 8, border: `1px solid ${COLORS.bg.border}` }}>
                     <div style={{ fontSize: 11, color: COLORS.text.muted, textTransform: 'uppercase' }}>Target Column</div>
                     {datasetProfile.target_candidates && datasetProfile.target_candidates.length > 1 ? (
-                      <select
-                        value={selectedTargetOverride || datasetProfile.selected_target || ''}
-                        onChange={(e) => {
-                          const target = e.target.value;
-                          setSelectedTargetOverride(target);
-                          loadDatasetProfile(selectedDatasetId, domain, target);
-                        }}
-                        style={{
-                          width: '100%',
-                          background: COLORS.bg.dark,
-                          border: `1px solid ${COLORS.primary}`,
-                          color: COLORS.success,
-                          fontWeight: 700,
-                          fontSize: 12,
-                          borderRadius: 6,
-                          padding: '2px 4px',
-                          marginTop: 2,
-                          outline: 'none',
-                        }}
-                      >
-                        {datasetProfile.target_candidates.map((t) => (
-                          <option key={t} value={t}>
-                            {t}
-                          </option>
-                        ))}
-                      </select>
+                      <>
+                        <select
+                          value={selectedTargetOverride || datasetProfile.selected_target || ''}
+                          onChange={(e) => {
+                            const target = e.target.value;
+                            recordConfirmedMapping(selectedDatasetId, { target });
+                            loadDatasetProfile(selectedDatasetId, domain, target);
+                          }}
+                          style={{
+                            width: '100%',
+                            background: COLORS.bg.dark,
+                            border: `1px solid ${datasetProfile.is_ambiguous_target && !confirmedMappings[selectedDatasetId]?.target ? COLORS.warning : COLORS.primary}`,
+                            color: COLORS.success,
+                            fontWeight: 700,
+                            fontSize: 12,
+                            borderRadius: 6,
+                            padding: '2px 4px',
+                            marginTop: 2,
+                            outline: 'none',
+                          }}
+                        >
+                          {datasetProfile.target_candidates.map((t) => (
+                            <option key={t} value={t}>
+                              {t}
+                            </option>
+                          ))}
+                        </select>
+                        {datasetProfile.is_ambiguous_target && !confirmedMappings[selectedDatasetId]?.target && (
+                          <div style={{ fontSize: 10, color: COLORS.warning, marginTop: 4, fontWeight: 600 }}>
+                            Select &amp; confirm target
+                          </div>
+                        )}
+                      </>
                     ) : (
                       <div style={{ fontSize: 13, fontWeight: 700, color: COLORS.success, marginTop: 2 }}>
                         {datasetProfile.selected_target || 'None Detected'}
                       </div>
                     )}
                   </div>
+
+                  {(() => {
+                    const freqInfo = formatFrequencyAndChronology(
+                      datasetProfile.temporal_frequency,
+                      datasetProfile.is_chronological,
+                      datasetProfile.data_quality_summary,
+                    );
+                    return (
+                      <div style={{ background: COLORS.bg.card, padding: 10, borderRadius: 8, border: `1px solid ${COLORS.bg.border}` }}>
+                        <div style={{ fontSize: 11, color: COLORS.text.muted, textTransform: 'uppercase' }}>Frequency &amp; Order</div>
+                        <div style={{ fontSize: 13, fontWeight: 700, color: COLORS.text.primary, marginTop: 2 }}>
+                          {freqInfo.label}
+                        </div>
+                        <div style={{ fontSize: 10, color: COLORS.text.muted, marginTop: 2 }}>
+                          {freqInfo.chronologicalText}
+                        </div>
+                      </div>
+                    );
+                  })()}
 
                   <div style={{ background: COLORS.bg.card, padding: 10, borderRadius: 8, border: `1px solid ${COLORS.bg.border}` }}>
                     <div style={{ fontSize: 11, color: COLORS.text.muted, textTransform: 'uppercase' }}>Unique Timestamps</div>
@@ -3681,6 +3827,60 @@ export default function ForecastDashboard({
                       <strong>Unsuitability Reasons:</strong> {datasetProfile.suitability.reasons.join(' | ')}
                     </div>
                   )}
+                  {Array.isArray(datasetProfile.actionable_hints) && datasetProfile.actionable_hints.length > 0 && (
+                    <div style={{ color: THEME.accent.primaryLight, marginTop: 4 }}>
+                      <strong>Recommended Actions:</strong> {datasetProfile.actionable_hints.join(' | ')}
+                    </div>
+                  )}
+                  {(() => {
+                    const roleItems = summarizeSemanticMappings(datasetProfile.semantic_mappings);
+                    if (!roleItems.length) return null;
+                    return (
+                      <div style={{ marginTop: 8, paddingTop: 8, borderTop: `1px solid ${COLORS.bg.border}66` }}>
+                        <div style={{ fontSize: 11, fontWeight: 700, color: COLORS.text.muted, textTransform: 'uppercase', marginBottom: 6 }}>
+                          Detected Column Roles &amp; Governance
+                        </div>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                          {roleItems.slice(0, 14).map((item) => {
+                            const toneColor =
+                              item.tone === 'success' ? COLORS.success
+                                : item.tone === 'danger' ? COLORS.accent
+                                : item.tone === 'warning' ? COLORS.warning
+                                : item.tone === 'teal' ? '#2dd4bf'
+                                : COLORS.primary;
+                            return (
+                              <span
+                                key={item.column}
+                                title={item.reason || `${item.roleLabel}${item.confidencePct !== null ? ` (${item.confidencePct}%)` : ''}`}
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: 5,
+                                  padding: '3px 8px',
+                                  borderRadius: 6,
+                                  fontSize: 11,
+                                  background: `${toneColor}16`,
+                                  border: `1px solid ${toneColor}44`,
+                                  color: COLORS.text.primary,
+                                }}
+                              >
+                                <span style={{ color: toneColor, fontWeight: 700 }}>{item.roleLabel}:</span>
+                                <span>{item.column}</span>
+                                {item.confidencePct !== null && (
+                                  <span style={{ color: COLORS.text.muted, fontSize: 10 }}>({item.confidencePct}%)</span>
+                                )}
+                              </span>
+                            );
+                          })}
+                          {roleItems.length > 14 && (
+                            <span style={{ fontSize: 11, color: COLORS.text.muted, alignSelf: 'center' }}>
+                              +{roleItems.length - 14} more columns
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
               </div>
             ) : null}
@@ -4025,12 +4225,45 @@ export default function ForecastDashboard({
           {uploadTargetConfirmation && (
             <div style={{ marginTop: 14, padding: 16, borderRadius: 12, background: '#f59e0b14', border: '1px solid #f59e0b55' }}>
               <div style={{ fontSize: 14, fontWeight: 700, color: '#fbbf24', marginBottom: 6 }}>
-                Confirm Forecasting Target Variable ({uploadTargetConfirmation.filename})
+                Confirm Schema Mapping ({uploadTargetConfirmation.filename})
               </div>
               <p style={{ fontSize: 12, color: COLORS.text.secondary, margin: '0 0 12px', lineHeight: 1.5 }}>
                 {uploadTargetConfirmation.actionableHint}
-                {uploadTargetConfirmation.timeColumn ? ` Detected time column: "${uploadTargetConfirmation.timeColumn}".` : ''}
               </p>
+
+              {Array.isArray(uploadTargetConfirmation.timeOptions) && uploadTargetConfirmation.timeOptions.length > 0 && (
+                <div style={{ marginBottom: 12 }}>
+                  <label style={{ display: 'block', fontSize: 11, fontWeight: 700, color: COLORS.text.secondary, textTransform: 'uppercase', marginBottom: 6 }}>
+                    Timestamp / Date Column
+                  </label>
+                  <select
+                    value={selectedUploadTimeCol || uploadTargetConfirmation.timeColumn || ''}
+                    onChange={(e) => setSelectedUploadTimeCol(e.target.value)}
+                    style={{
+                      width: '100%',
+                      maxWidth: 380,
+                      background: COLORS.bg.dark,
+                      border: `1px solid ${uploadTargetConfirmation.needsTimeConfirmation ? COLORS.warning : COLORS.bg.border}`,
+                      borderRadius: 8,
+                      padding: '8px 10px',
+                      color: COLORS.text.primary,
+                      fontSize: 13,
+                      fontWeight: 600,
+                      outline: 'none',
+                    }}
+                  >
+                    {uploadTargetConfirmation.timeOptions.map((opt) => (
+                      <option key={opt.name} value={opt.name}>
+                        {opt.name}{typeof opt.confidence === 'number' ? ` (${Math.round(opt.confidence * 100)}%)` : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div style={{ fontSize: 11, fontWeight: 700, color: COLORS.text.secondary, textTransform: 'uppercase', marginBottom: 6 }}>
+                Forecast Target Variable
+              </div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 12 }}>
                 {(uploadTargetConfirmation.candidates || []).map((cand) => {
                   const isChosen = selectedUploadTarget === cand.name;
@@ -4077,9 +4310,16 @@ export default function ForecastDashboard({
                   );
                 })}
               </div>
+
+              {Array.isArray(uploadTargetConfirmation.warnings) && uploadTargetConfirmation.warnings.length > 0 && (
+                <div style={{ marginBottom: 10, fontSize: 11, color: '#fcd34d', lineHeight: 1.5 }}>
+                  <strong>Validation Notes:</strong> {uploadTargetConfirmation.warnings.join(' | ')}
+                </div>
+              )}
+
               <button
                 type="button"
-                onClick={() => handleConfirmUploadTarget(selectedUploadTarget)}
+                onClick={() => handleConfirmUploadTarget(selectedUploadTarget, selectedUploadTimeCol)}
                 disabled={uploadLoading || !selectedUploadTarget}
                 style={{
                   background: uploadLoading || !selectedUploadTarget ? THEME.bg.border : THEME.accent.primary,
@@ -4092,7 +4332,7 @@ export default function ForecastDashboard({
                   cursor: uploadLoading || !selectedUploadTarget ? 'not-allowed' : 'pointer',
                 }}
               >
-                {uploadLoading ? 'Preparing Selected Target...' : `Confirm Target (${selectedUploadTarget || 'Select'}) & Prepare`}
+                {uploadLoading ? 'Preparing Selected Mapping...' : `Confirm Mapping (${selectedUploadTarget || 'Select'}) & Prepare`}
               </button>
             </div>
           )}
@@ -4111,10 +4351,18 @@ export default function ForecastDashboard({
                 const detTime = prepSum?.detected_timestamp || uploadProcess?.time_column || uploadValidation?.time_column || '—';
                 const detTarget = prepSum?.detected_target || uploadProcess?.target || uploadValidation?.target || '—';
                 const detUnit = prepSum?.unit || uploadProcess?.unit || uploadValidation?.unit;
-                const detFreq = prepSum?.detected_frequency || uploadProcess?.detected_frequency || uploadValidation?.temporal_frequency || '—';
+                const detFreqRaw = prepSum?.detected_frequency || uploadProcess?.detected_frequency || uploadValidation?.temporal_frequency || 'unknown';
+                const freqMeta = formatFrequencyAndChronology(detFreqRaw, uploadValidation?.is_chronological, uploadValidation?.data_quality_summary);
                 const predsList = prepSum?.selected_predictors || uploadValidation?.predictors || [];
                 const geoSeries = prepSum?.geographic_info?.detected_geographic_series || uploadValidation?.detected_geographic_series || [];
                 const parentTotals = prepSum?.geographic_info?.parent_totals || [];
+                const roleItems = summarizeSemanticMappings(uploadValidation?.semantic_mappings);
+                const warnings = uploadValidation?.validation_warnings || [];
+                const hints = uploadValidation?.actionable_hints || [];
+                const numericCols = uploadValidation?.numeric_columns || [];
+                const catCols = uploadValidation?.categorical_columns || [];
+                const weatherCalendarCols = roleItems.filter((r) => r.role === 'weather' || r.role === 'calendar').map((r) => r.column);
+                const excludedCols = roleItems.filter((r) => r.role === 'identifier' || r.role === 'ignore_pii').map((r) => `${r.column} (${r.role === 'ignore_pii' ? 'PII' : 'ID'})`);
 
                 return (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -4123,7 +4371,7 @@ export default function ForecastDashboard({
                         <strong style={{ color: COLORS.text.primary, fontSize: 13 }}>{uploadInfo.filename}</strong>
                         {' · '}{uploadInfo.row_count} rows × {uploadInfo.column_count} cols
                       </div>
-                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
                         {uploadValidation && (
                           <span style={{ padding: '2px 8px', borderRadius: 6, fontSize: 11, fontWeight: 700, background: uploadValidation.is_valid ? '#10b98122' : '#ef444422', color: uploadValidation.is_valid ? '#34d399' : '#f87171' }}>
                             Validation: {uploadValidation.is_valid ? 'Passed' : 'Failed'}
@@ -4134,18 +4382,117 @@ export default function ForecastDashboard({
                             {uploadProcess.features_ready ? 'Ready for Forecasting' : 'Not Prepared'}
                           </span>
                         )}
+                        {uploadValidation?.is_valid && !uploadTargetConfirmation && Array.isArray(uploadInfo.columns) && uploadInfo.columns.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedUploadTarget(detTarget !== '—' ? detTarget : (uploadValidation?.target || ''));
+                              setSelectedUploadTimeCol(detTime !== '—' ? detTime : (uploadValidation?.time_column || ''));
+                              setShowManualMappingEditor((prev) => !prev);
+                            }}
+                            style={{
+                              background: 'transparent',
+                              color: COLORS.primary,
+                              border: `1px solid ${COLORS.primary}55`,
+                              borderRadius: 6,
+                              padding: '2px 8px',
+                              fontSize: 11,
+                              fontWeight: 600,
+                              cursor: 'pointer',
+                            }}
+                          >
+                            {showManualMappingEditor ? 'Hide Mapping Editor' : 'Change Timestamp / Target'}
+                          </button>
+                        )}
                       </div>
                     </div>
 
+                    {showManualMappingEditor && uploadValidation?.is_valid && !uploadTargetConfirmation && (
+                      <div style={{ padding: 10, borderRadius: 8, background: COLORS.bg.card, border: `1px solid ${COLORS.bg.border}`, display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'flex-end' }}>
+                        <div style={{ minWidth: 180, flex: 1 }}>
+                          <label style={{ display: 'block', fontSize: 10, color: COLORS.text.muted, textTransform: 'uppercase', marginBottom: 4 }}>Timestamp Column</label>
+                          <select
+                            value={selectedUploadTimeCol}
+                            onChange={(e) => setSelectedUploadTimeCol(e.target.value)}
+                            style={{ width: '100%', background: COLORS.bg.dark, border: `1px solid ${COLORS.bg.border}`, borderRadius: 6, padding: '6px 8px', color: COLORS.text.primary, fontSize: 12 }}
+                          >
+                            {(uploadInfo.columns || []).map((c) => <option key={c} value={c}>{c}</option>)}
+                          </select>
+                        </div>
+                        <div style={{ minWidth: 180, flex: 1 }}>
+                          <label style={{ display: 'block', fontSize: 10, color: COLORS.text.muted, textTransform: 'uppercase', marginBottom: 4 }}>Target Column</label>
+                          <select
+                            value={selectedUploadTarget}
+                            onChange={(e) => setSelectedUploadTarget(e.target.value)}
+                            style={{ width: '100%', background: COLORS.bg.dark, border: `1px solid ${COLORS.bg.border}`, borderRadius: 6, padding: '6px 8px', color: COLORS.text.primary, fontSize: 12 }}
+                          >
+                            {(uploadInfo.columns || []).filter((c) => c !== selectedUploadTimeCol).map((c) => <option key={c} value={c}>{c}</option>)}
+                          </select>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={uploadLoading || !selectedUploadTarget || !selectedUploadTimeCol}
+                          onClick={async () => {
+                            setUploadLoading(true);
+                            setUploadError(null);
+                            try {
+                              const reval = await validateDataset({
+                                datasetId: uploadInfo.dataset_id,
+                                domain: uploadDomain,
+                                accessToken,
+                                target: selectedUploadTarget,
+                                timeColumn: selectedUploadTimeCol,
+                              });
+                              setUploadValidation(reval);
+                              const proc = await preprocessDataset({
+                                datasetId: uploadInfo.dataset_id,
+                                accessToken,
+                                target: selectedUploadTarget,
+                                timeColumn: selectedUploadTimeCol,
+                              });
+                              await finalizePreparedUpload(proc, uploadInfo.dataset_id, uploadDomain, {
+                                target: selectedUploadTarget,
+                                timeColumn: selectedUploadTimeCol,
+                              });
+                            } catch (err) {
+                              setUploadError(err.message || 'Unable to apply selected column mapping.');
+                            } finally {
+                              setUploadLoading(false);
+                            }
+                          }}
+                          style={{ background: COLORS.primary, color: '#fff', border: 'none', borderRadius: 6, padding: '7px 14px', fontSize: 12, fontWeight: 700, cursor: uploadLoading ? 'not-allowed' : 'pointer' }}
+                        >
+                          {uploadLoading ? 'Applying...' : 'Apply & Re-prepare'}
+                        </button>
+                      </div>
+                    )}
+
                     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 8 }}>
-                      <div><strong style={{ color: COLORS.text.primary }}>Structure:</strong> {structureLabel} ({detFreq})</div>
+                      <div><strong style={{ color: COLORS.text.primary }}>Structure:</strong> {structureLabel}</div>
                       <div><strong style={{ color: COLORS.text.primary }}>Timestamp:</strong> {detTime}</div>
                       <div><strong style={{ color: COLORS.text.primary }}>Target:</strong> {detTarget}{detUnit && detUnit !== 'Unspecified in source' ? ` (${detUnit})` : ''}</div>
+                      <div>
+                        <strong style={{ color: COLORS.text.primary }}>Frequency:</strong> {freqMeta.label} · {freqMeta.chronologicalText}
+                        {freqMeta.regularityNote ? ` (${freqMeta.regularityNote})` : ''}
+                      </div>
                     </div>
 
-                    <div>
-                      <strong style={{ color: COLORS.text.primary }}>Predictor Features ({predsList.length}):</strong>{' '}
-                      {predsList.length > 0 ? predsList.slice(0, 12).join(', ') + (predsList.length > 12 ? ` (+${predsList.length - 12} more)` : '') : 'Univariate target & calendar/lag features'}
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 6 }}>
+                      <div>
+                        <strong style={{ color: COLORS.text.primary }}>Predictors ({predsList.length}):</strong>{' '}
+                        {predsList.length > 0 ? predsList.slice(0, 10).join(', ') + (predsList.length > 10 ? ` (+${predsList.length - 10} more)` : '') : 'Univariate target & calendar/lag features'}
+                      </div>
+                      {weatherCalendarCols.length > 0 && (
+                        <div><strong style={{ color: COLORS.text.primary }}>Weather / Calendar:</strong> {weatherCalendarCols.join(', ')}</div>
+                      )}
+                      {(numericCols.length > 0 || catCols.length > 0) && (
+                        <div>
+                          <strong style={{ color: COLORS.text.primary }}>Feature Types:</strong> {numericCols.length} numeric · {catCols.length} categorical
+                        </div>
+                      )}
+                      {excludedCols.length > 0 && (
+                        <div><strong style={{ color: COLORS.warning }}>Identifiers / PII Excluded:</strong> {excludedCols.join(', ')}</div>
+                      )}
                     </div>
 
                     <div>
@@ -4156,6 +4503,59 @@ export default function ForecastDashboard({
                           : `Geographic attributes detected (${(uploadValidation?.geographic_columns || []).join(', ')})`)
                         : 'No geographic columns detected — full dataset will be forecasted cleanly without geographic filters.'}
                     </div>
+
+                    {roleItems.length > 0 && (
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, paddingTop: 4 }}>
+                        {roleItems.slice(0, 12).map((item) => {
+                          const toneColor =
+                            item.tone === 'success' ? COLORS.success
+                              : item.tone === 'danger' ? COLORS.accent
+                              : item.tone === 'warning' ? COLORS.warning
+                              : item.tone === 'teal' ? '#2dd4bf'
+                              : COLORS.primary;
+                          return (
+                            <span
+                              key={item.column}
+                              title={item.reason || `${item.roleLabel}${item.confidencePct !== null ? ` (${item.confidencePct}%)` : ''}`}
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 4,
+                                padding: '2px 7px',
+                                borderRadius: 6,
+                                fontSize: 11,
+                                background: `${toneColor}16`,
+                                border: `1px solid ${toneColor}44`,
+                                color: COLORS.text.primary,
+                              }}
+                            >
+                              <strong style={{ color: toneColor }}>{item.roleLabel}:</strong> {item.column}
+                              {item.confidencePct !== null && (
+                                <span style={{ color: COLORS.text.muted, fontSize: 10 }}>({item.confidencePct}%)</span>
+                              )}
+                            </span>
+                          );
+                        })}
+                        {roleItems.length > 12 && (
+                          <span style={{ fontSize: 11, color: COLORS.text.muted, alignSelf: 'center' }}>
+                            +{roleItems.length - 12} more columns
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                    {(warnings.length > 0 || hints.length > 0) && (
+                      <div style={{ padding: '8px 10px', borderRadius: 8, background: '#f59e0b12', border: '1px solid #f59e0b40', fontSize: 11, lineHeight: 1.5 }}>
+                        {warnings.length > 0 && (
+                          <div style={{ color: '#fcd34d' }}><strong>Validation Warnings:</strong> {warnings.join(' | ')}</div>
+                        )}
+                        {hints.length > 0 && (
+                          <div style={{ color: THEME.accent.primaryLight, marginTop: warnings.length > 0 ? 3 : 0 }}>
+                            <strong>Actionable Hints:</strong> {hints.join(' | ')}
+                          </div>
+                        )}
+                      </div>
+                    )}
 
                     {prepSum && (
                       <div style={{ paddingTop: 6, borderTop: `1px solid ${COLORS.bg.border}66` }}>
@@ -4169,7 +4569,7 @@ export default function ForecastDashboard({
                       </div>
                     )}
 
-                    {uploadProcess?.features_ready && (
+                    {uploadProcess?.features_ready && uploadValidation?.is_valid !== false && !uploadTargetConfirmation && (
                       <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 4 }}>
                         <button
                           type="button"

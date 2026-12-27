@@ -13,6 +13,16 @@ load_dotenv(_ENV_FILE)
 
 
 
+def _safe_int_env(name: str, default: int, *, minimum: int = 1) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return max(minimum, int(raw.strip()))
+    except ValueError:
+        return default
+
+
 class Config:
     """Base configuration for the SmartXSense backend."""
 
@@ -40,8 +50,15 @@ class Config:
     )
     MAX_CONTENT_LENGTH = int(os.getenv("MAX_UPLOAD_BYTES", str(50 * 1024 * 1024)))
 
-    # LLM Explanation Layer Configuration
+    # LLM Explanation & Schema Discovery Layer Configuration
     GROQ_API_KEY = os.getenv("GROQ_API_KEY")
     GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+    GROQ_TIMEOUT_SECONDS = _safe_int_env("GROQ_TIMEOUT_SECONDS", 12)
+    GROQ_SCHEMA_TIMEOUT_SECONDS = _safe_int_env("GROQ_SCHEMA_TIMEOUT_SECONDS", 10)
     OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
     OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3:8b")
+    OLLAMA_TIMEOUT_SECONDS = _safe_int_env("OLLAMA_TIMEOUT_SECONDS", 20)
+    OLLAMA_SCHEMA_TIMEOUT_SECONDS = _safe_int_env("OLLAMA_SCHEMA_TIMEOUT_SECONDS", 30)
+    OLLAMA_HEALTH_TIMEOUT_SECONDS = _safe_int_env("OLLAMA_HEALTH_TIMEOUT_SECONDS", 3)
+    LLM_EXPLANATION_MAX_TOKENS = _safe_int_env("LLM_EXPLANATION_MAX_TOKENS", 600, minimum=64)
+    LLM_SCHEMA_MAX_TOKENS = _safe_int_env("LLM_SCHEMA_MAX_TOKENS", 1400, minimum=128)

@@ -185,6 +185,26 @@ def preprocess_dataset(dataset: Dataset, payload: object) -> tuple[DatasetPrepro
                 processed = processed[keep_cols]
 
         processed["calendar_region"] = options["dataset_region"]
+        # Safely sanitize any mixed-scalar or unsupported object columns before Parquet export
+        unsupported_norm_cols = {
+            c for c in list(processed.columns)
+            if any(
+                schema_res.column_roles.get(orig) == "excluded_unsupported_type"
+                and (orig == c or orig.lower().replace(" ", "_") == c)
+                for orig in schema_res.column_roles
+            )
+        }
+        if unsupported_norm_cols:
+            processed = processed.drop(columns=[c for c in unsupported_norm_cols if c in processed.columns])
+        for obj_col in processed.select_dtypes(include=["object"]).columns:
+            non_null_obj = processed[obj_col].dropna()
+            if non_null_obj.map(lambda v: isinstance(v, (dict, list, set, tuple, bytes))).any():
+                processed = processed.drop(columns=[obj_col])
+            elif non_null_obj.map(type).nunique() > 1:
+                processed[obj_col] = processed[obj_col].where(
+                    processed[obj_col].isna(),
+                    processed[obj_col].astype(str),
+                )
         output_dir.mkdir(parents=True, exist_ok=True)
         processed.to_parquet(output_path, index=False)
     except (DatasetError, PreprocessingError) as exc:

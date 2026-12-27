@@ -71,12 +71,14 @@ async function parseJsonResponse(response) {
   }
   if (!response.ok || data.status === 'error') {
     const baseMessage = data.message || `Request failed with status ${response.status}`;
-    const schemaMsg = Array.isArray(data.errors?.schema) && data.errors.schema.length > 0 && data.errors.schema[0] !== baseMessage
-      ? ` ${data.errors.schema[0]}`
-      : '';
+    const schemaEntries = Array.isArray(data.errors?.schema)
+      ? data.errors.schema.filter((item) => item && item !== baseMessage && item !== 'Schema validation failed')
+      : [];
+    const schemaMsg = schemaEntries.length > 0 ? ` ${schemaEntries.join(' ')}` : '';
     const hint = data.errors?.actionable_hint ? ` ${data.errors.actionable_hint}` : '';
     const statusPrefix = !response.ok ? `HTTP ${response.status} — ` : '';
     const err = new Error(`${statusPrefix}${baseMessage}${schemaMsg}${hint}`);
+    err.schemaErrors = schemaEntries;
     err.status = response.status;
     err.data = data.data;
     err.errors = data.errors;

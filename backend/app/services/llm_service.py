@@ -136,17 +136,74 @@ Top Verified SHAP Drivers: {shap_features[:5]}
 Generate the structured 5-section viva explanation following all compliance guidelines."""
 
 
-def check_ollama_model_available(base_url: str, model_name: str) -> bool:
+def _get_config_int(key: str, default: int, *, minimum: int = 1) -> int:
+    """Retrieve a positive integer configuration setting from Flask config or env."""
+    raw = _get_config_var(key)
+    if raw is None:
+        return default
+    try:
+        return max(minimum, int(raw))
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_llm_json_object(raw_response: str | None) -> dict[str, Any] | None:
+    """Parse an LLM response into a JSON object, tolerating markdown fences and trailing commas."""
+    if not raw_response or not isinstance(raw_response, str):
+        return None
+    cleaned = re.sub(r"```(?:json)?", "", raw_response, flags=re.IGNORECASE).replace("```", "").strip()
+    if not cleaned:
+        return None
+
+    # Extract balanced JSON object substring if surrounding prose exists.
+    start = cleaned.find("{")
+    if start == -1:
+        return None
+    depth = 0
+    in_string = False
+    escaped = False
+    end = -1
+    for idx in range(start, len(cleaned)):
+        ch = cleaned[idx]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        else:
+            if ch == '"':
+                in_string = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = idx + 1
+                    break
+
+    candidate = cleaned[start:end] if end != -1 else cleaned[start:]
+    candidate = re.sub(r",\s*([}\]])", r"\1", candidate)
+    try:
+        parsed = json.loads(candidate, strict=False)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def check_ollama_model_available(base_url: str, model_name: str, *, timeout: int | None = None) -> bool:
     """Verify if the configured Ollama model is installed and accessible locally."""
+    health_timeout = timeout if timeout is not None else _get_config_int("OLLAMA_HEALTH_TIMEOUT_SECONDS", 3)
     try:
         url = f"{base_url.rstrip('/')}/api/tags"
-        resp = requests.get(url, timeout=3)
+        resp = requests.get(url, timeout=health_timeout)
         if resp.status_code == 200:
             data = resp.json()
             models = data.get("models", [])
             installed_names = [m.get("name", "").lower() for m in models]
             target_clean = model_name.lower().strip()
-            
+
             # Check exact match or tag match e.g. "qwen3:8b" in "qwen3:8b:latest"
             if any(target_clean == name or name.startswith(f"{target_clean}:") for name in installed_names):
                 return True
@@ -166,36 +223,47 @@ def call_groq_api(
     system_prompt: str,
     user_prompt: str,
     *,
-    timeout: int = 12,
-    max_tokens: int = 600,
+    timeout: int | None = None,
+    max_tokens: int | None = None,
+    json_mode: bool = False,
 ) -> str | None:
     """Call Groq Cloud Chat Completions API securely using configured GROQ_MODEL."""
     global _GROQ_COOLDOWN_UNTIL
     import time
     if time.monotonic() < _GROQ_COOLDOWN_UNTIL:
+        logger.info("Groq provider skipped during active rate-limit cooldown.")
         return None
+    req_timeout = timeout if timeout is not None else _get_config_int("GROQ_TIMEOUT_SECONDS", 12)
+    req_tokens = max_tokens if max_tokens is not None else _get_config_int("LLM_EXPLANATION_MAX_TOKENS", 600, minimum=64)
     url = "https://api.groq.com/openai/v1/chat/completions"
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json"
     }
-    payload = {
+    payload: dict[str, Any] = {
         "model": model_name,
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt}
         ],
         "temperature": 0.2,
-        "max_tokens": max_tokens
+        "max_tokens": req_tokens,
     }
+    if json_mode:
+        payload["response_format"] = {"type": "json_object"}
     try:
-        resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
+        resp = requests.post(url, headers=headers, json=payload, timeout=req_timeout)
+        if resp.status_code == 400 and json_mode and "response_format" in (resp.text or "").lower():
+            logger.info("Groq model '%s' rejected response_format=json_object; retrying plain completion.", model_name)
+            payload_no_rf = {k: v for k, v in payload.items() if k != "response_format"}
+            resp = requests.post(url, headers=headers, json=payload_no_rf, timeout=req_timeout)
         if resp.status_code == 200:
             data = resp.json()
             choices = data.get("choices", [])
             if choices and "message" in choices[0] and "content" in choices[0]["message"]:
                 text = choices[0]["message"]["content"].strip()
                 if text:
+                    logger.info("LLM provider succeeded: provider=groq model=%s json_mode=%s", model_name, json_mode)
                     return text
         elif resp.status_code == 429:
             _GROQ_COOLDOWN_UNTIL = time.monotonic() + 120.0
@@ -207,10 +275,21 @@ def call_groq_api(
     return None
 
 
-def call_ollama_api(base_url: str, model_name: str, system_prompt: str, user_prompt: str) -> str | None:
-    """Call local Ollama Chat API."""
+def call_ollama_api(
+    base_url: str,
+    model_name: str,
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    timeout: int | None = None,
+    num_predict: int | None = None,
+    json_mode: bool = False,
+) -> str | None:
+    """Call local Ollama Chat API with configurable timeout and optional structured JSON output."""
+    req_timeout = timeout if timeout is not None else _get_config_int("OLLAMA_TIMEOUT_SECONDS", 20)
+    req_tokens = num_predict if num_predict is not None else _get_config_int("LLM_EXPLANATION_MAX_TOKENS", 600, minimum=64)
     url = f"{base_url.rstrip('/')}/api/chat"
-    payload = {
+    payload: dict[str, Any] = {
         "model": model_name,
         "messages": [
             {"role": "system", "content": system_prompt},
@@ -218,22 +297,33 @@ def call_ollama_api(base_url: str, model_name: str, system_prompt: str, user_pro
         ],
         "stream": False,
         "options": {
-            "temperature": 0.3,
-            "num_predict": 450
+            "temperature": 0.2 if json_mode else 0.3,
+            "num_predict": req_tokens,
         }
     }
+    if json_mode:
+        payload["format"] = "json"
+        if "qwen3" in str(model_name or "").lower():
+            # Prevent Qwen3 reasoning tokens from exhausting schema timeouts / empty JSON content.
+            payload["think"] = False
     try:
-        resp = requests.post(url, json=payload, timeout=5)
+        resp = requests.post(url, json=payload, timeout=req_timeout)
+        if resp.status_code == 400 and "think" in payload:
+            payload_no_think = {k: v for k, v in payload.items() if k != "think"}
+            resp = requests.post(url, json=payload_no_think, timeout=req_timeout)
         if resp.status_code == 200:
             data = resp.json()
             msg = data.get("message", {})
-            content = msg.get("content", "").strip() or msg.get("thinking", "").strip()
+            content = msg.get("content", "").strip()
+            if not content and not json_mode:
+                content = msg.get("thinking", "").strip()
             if content:
+                logger.info("LLM provider succeeded: provider=ollama model=%s json_mode=%s", model_name, json_mode)
                 return content
         else:
-            logger.warning(f"Ollama API returned HTTP {resp.status_code}")
+            logger.warning(f"Ollama API returned HTTP {resp.status_code} for model '{model_name}'")
     except Exception as err:
-        logger.warning(f"Ollama API request failed: {err}")
+        logger.warning(f"Ollama API request failed for model '{model_name}': {err}")
     return None
 
 
@@ -419,16 +509,26 @@ def generate_explanation(context: dict[str, Any]) -> dict[str, Any]:
     
     groq_key = _get_config_var("GROQ_API_KEY")
     groq_model = _get_config_var("GROQ_MODEL", "openai/gpt-oss-120b")
+    groq_timeout = _get_config_int("GROQ_TIMEOUT_SECONDS", 12)
     ollama_url = _get_config_var("OLLAMA_BASE_URL", "http://localhost:11434")
     ollama_model = _get_config_var("OLLAMA_MODEL", "qwen3:8b")
-    
+    ollama_timeout = _get_config_int("OLLAMA_TIMEOUT_SECONDS", 20)
+    max_tokens = _get_config_int("LLM_EXPLANATION_MAX_TOKENS", 600, minimum=64)
+
     sys_prompt = _build_system_prompt()
     user_prompt = _build_user_prompt(context)
     structured_summary = build_structured_summary(context)
-    
+
     # Provider 1: Groq Primary
     if groq_key and groq_key.strip():
-        groq_text = call_groq_api(groq_key.strip(), groq_model, sys_prompt, user_prompt)
+        groq_text = call_groq_api(
+            groq_key.strip(),
+            groq_model,
+            sys_prompt,
+            user_prompt,
+            timeout=groq_timeout,
+            max_tokens=max_tokens,
+        )
         if groq_text:
             return {
                 "provider": "groq",
@@ -441,10 +541,16 @@ def generate_explanation(context: dict[str, Any]) -> dict[str, Any]:
                 "dataset_hash": dataset_hash,
             }
 
-            
     # Provider 2: Ollama Fallback
     if check_ollama_model_available(ollama_url, ollama_model):
-        ollama_text = call_ollama_api(ollama_url, ollama_model, sys_prompt, user_prompt)
+        ollama_text = call_ollama_api(
+            ollama_url,
+            ollama_model,
+            sys_prompt,
+            user_prompt,
+            timeout=ollama_timeout,
+            num_predict=max_tokens,
+        )
         if ollama_text:
             return {
                 "provider": "ollama",
@@ -456,8 +562,9 @@ def generate_explanation(context: dict[str, Any]) -> dict[str, Any]:
                 "dataset_id": dataset_id,
                 "dataset_hash": dataset_hash,
             }
-            
+
     # Provider 3: Deterministic Fallback
+    logger.info("Using deterministic fallback explanation for dataset_id=%s", dataset_id)
     det_text = generate_deterministic_explanation(context)
     return {
         "provider": "deterministic",
@@ -491,34 +598,54 @@ def _norm_schema_col(name: Any) -> str:
     return re.sub(r"_+", "_", s)
 
 
+def _schema_cache_col_key(
+    columns: list[str],
+    column_dtypes: dict[str, Any] | None = None,
+) -> tuple[tuple[str, str], ...]:
+    dtypes = column_dtypes or {}
+    return tuple((str(c), str(dtypes.get(str(c), ""))) for c in columns)
+
+
 def semantic_match_columns_llm(
     columns: list[str],
     concepts: list[str],
     sample_data: dict[str, list[Any]] | None = None,
+    *,
+    domain: str | None = None,
+    column_dtypes: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Use LLM routing (Groq -> Ollama -> Deterministic) to semantically match dataset columns to required concepts.
-    
+    """Use LLM routing (Groq -> Ollama -> Empty/Deterministic fallback) to match dataset columns to concepts.
+
     Guarantees:
     - Never invents non-existent columns (strictly constrained to input `columns`).
-    - Returns confidence score for each mapped concept.
+    - Uses structured JSON parsing tolerant of markdown fences and trailing commas.
+    - Never caches failed, empty, or malformed LLM responses.
     """
-    import json
-    
     valid_cols_set = set(columns)
     if not columns or not concepts:
         return {}
 
-    cache_key = ("semantic", tuple(str(c) for c in columns), tuple(str(x) for x in concepts))
+    norm_domain = str(domain or "generic").strip().lower() or "generic"
+    cache_key = (
+        "semantic",
+        norm_domain,
+        _schema_cache_col_key(columns, column_dtypes),
+        tuple(str(x) for x in concepts),
+    )
     with _cache_lock():
         cached = _LLM_SCHEMA_CACHE.get(cache_key)
         if cached is not None:
+            logger.debug("LLM semantic schema cache hit (domain=%s, cols=%d)", norm_domain, len(columns))
             return {k: dict(v) for k, v in cached.items()}
-        
+
     groq_key = _get_config_var("GROQ_API_KEY")
     groq_model = _get_config_var("GROQ_MODEL", "openai/gpt-oss-120b")
+    groq_timeout = _get_config_int("GROQ_SCHEMA_TIMEOUT_SECONDS", 10)
     ollama_url = _get_config_var("OLLAMA_BASE_URL", "http://localhost:11434")
     ollama_model = _get_config_var("OLLAMA_MODEL", "qwen3:8b")
-    
+    ollama_timeout = _get_config_int("OLLAMA_SCHEMA_TIMEOUT_SECONDS", 30)
+    schema_tokens = _get_config_int("LLM_SCHEMA_MAX_TOKENS", 1400, minimum=128)
+
     sys_prompt = (
         "You are an expert data engineer for time-series forecasting. "
         "Your task is to map required semantic concepts to the EXACT column names provided in the dataset schema. "
@@ -528,48 +655,78 @@ def semantic_match_columns_llm(
         "3. Output ONLY a valid JSON object mapping each concept to {\"column\": \"<exact_column_name>\", \"confidence\": <float_0_to_1>}.\n"
         "4. If a concept has no matching column in the dataset, set column to null and confidence to 0.0."
     )
-    
+
     user_prompt = (
+        f"DOMAIN: {norm_domain}\n"
         f"AVAILABLE COLUMNS IN DATASET:\n{json.dumps(columns)}\n\n"
         f"REQUIRED CONCEPTS TO MAP:\n{json.dumps(concepts)}\n\n"
     )
+    if column_dtypes:
+        user_prompt += f"COLUMN DATA TYPES:\n{json.dumps({str(c): str(column_dtypes[c]) for c in columns if c in column_dtypes})}\n\n"
     if sample_data:
         user_prompt += f"SAMPLE PREVIEW DATA (first few rows):\n{json.dumps(sample_data)}\n\n"
-        
     user_prompt += "Return JSON mapping matching the concepts:"
-    
-    raw_response = None
-    if groq_key and groq_key.strip():
-        raw_response = call_groq_api(groq_key.strip(), groq_model, sys_prompt, user_prompt)
-        
-    if not raw_response and check_ollama_model_available(ollama_url, ollama_model):
-        raw_response = call_ollama_api(ollama_url, ollama_model, sys_prompt, user_prompt)
-        
-    results: dict[str, dict[str, Any]] = {}
-    if raw_response:
-        try:
-            # Extract JSON block
-            json_match = re.search(r"\{[\s\S]*\}", raw_response)
-            if json_match:
-                parsed = json.loads(json_match.group(0))
-                if isinstance(parsed, dict):
-                    for concept, mapping in parsed.items():
-                        if isinstance(mapping, dict):
-                            col = mapping.get("column")
-                            conf = float(mapping.get("confidence", 0.0))
-                            if col in valid_cols_set and conf >= 0.5:
-                                results[concept] = {
-                                    "column": col,
-                                    "confidence": min(1.0, conf),
-                                    "method": "llm_semantic",
-                                }
-        except Exception as err:
-            logger.warning(f"Failed to parse LLM semantic match response: {err}")
 
-    with _cache_lock():
-        if len(_LLM_SCHEMA_CACHE) >= _MAX_LLM_SCHEMA_CACHE:
-            _LLM_SCHEMA_CACHE.pop(next(iter(_LLM_SCHEMA_CACHE)))
-        _LLM_SCHEMA_CACHE[cache_key] = {k: dict(v) for k, v in results.items()}
+    raw_response = None
+    provider_used = None
+    if groq_key and groq_key.strip():
+        raw_response = call_groq_api(
+            groq_key.strip(),
+            groq_model,
+            sys_prompt,
+            user_prompt,
+            timeout=groq_timeout,
+            max_tokens=schema_tokens,
+            json_mode=True,
+        )
+        if raw_response:
+            provider_used = "groq"
+
+    if not raw_response and check_ollama_model_available(ollama_url, ollama_model):
+        raw_response = call_ollama_api(
+            ollama_url,
+            ollama_model,
+            sys_prompt,
+            user_prompt,
+            timeout=ollama_timeout,
+            num_predict=schema_tokens,
+            json_mode=True,
+        )
+        if raw_response:
+            provider_used = "ollama"
+
+    results: dict[str, dict[str, Any]] = {}
+    parsed_successfully = False
+    if raw_response:
+        parsed = _parse_llm_json_object(raw_response)
+        if parsed is None:
+            logger.warning("Failed to parse LLM semantic match JSON response (provider=%s).", provider_used)
+        else:
+            parsed_successfully = True
+            for concept, mapping in parsed.items():
+                if not isinstance(mapping, dict):
+                    continue
+                col = mapping.get("column")
+                try:
+                    conf = float(mapping.get("confidence", 0.0))
+                except (TypeError, ValueError):
+                    conf = 0.0
+                if col in valid_cols_set and conf >= 0.5:
+                    results[concept] = {
+                        "column": col,
+                        "confidence": min(1.0, conf),
+                        "method": "llm_semantic",
+                        "provider": provider_used,
+                    }
+
+    # Never cache failed, timed-out, or invalid-JSON attempts so subsequent requests can retry.
+    if parsed_successfully and results:
+        with _cache_lock():
+            if len(_LLM_SCHEMA_CACHE) >= _MAX_LLM_SCHEMA_CACHE:
+                _LLM_SCHEMA_CACHE.pop(next(iter(_LLM_SCHEMA_CACHE)))
+            _LLM_SCHEMA_CACHE[cache_key] = {k: dict(v) for k, v in results.items()}
+    elif not raw_response:
+        logger.info("Semantic schema LLM unavailable; returning empty mapping without caching (cols=%d).", len(columns))
 
     return results
 
@@ -577,6 +734,9 @@ def semantic_match_columns_llm(
 def classify_geographic_columns_llm(
     columns: list[str],
     sample_data: dict[str, list[Any]] | None = None,
+    *,
+    domain: str | None = None,
+    column_dtypes: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Use LLM routing (Groq -> Ollama -> Deterministic fallback) to determine which columns
     represent geographic entities (states, provinces, regions, cities, countries, or parent aggregate totals)
@@ -586,18 +746,22 @@ def classify_geographic_columns_llm(
     - Strictly constrained to input column names.
     - Identifies geographic level (state, province, region, city, country, aggregate_total).
     - Explicitly tags non-geographic metrics with is_geographic=False instead of omitting them.
-    - Reusable across any domain and dataset structure without hard-coding specific states or countries.
+    - Never caches failed LLM calls that fell back without a valid parsed LLM response.
     """
-    import json
-    
     valid_cols_set = set(columns)
     if not columns:
         return {}
 
-    cache_key = ("geo_classify", tuple(str(c) for c in columns))
+    norm_domain = str(domain or "generic").strip().lower() or "generic"
+    cache_key = (
+        "geo_classify",
+        norm_domain,
+        _schema_cache_col_key(columns, column_dtypes),
+    )
     with _cache_lock():
         cached = _LLM_SCHEMA_CACHE.get(cache_key)
         if cached is not None:
+            logger.debug("LLM geographic schema cache hit (domain=%s, cols=%d)", norm_domain, len(columns))
             return {k: dict(v) for k, v in cached.items()}
 
     TOTAL_KEYWORDS = {"total", "sum", "all", "overall", "aggregate", "national", "grand_total", "all_india", "us_total", "world_total"}
@@ -657,11 +821,15 @@ def classify_geographic_columns_llm(
             continue
         remaining_cols.append(col)
 
+    should_cache = not remaining_cols
     if remaining_cols:
         groq_key = _get_config_var("GROQ_API_KEY")
         groq_model = _get_config_var("GROQ_MODEL", "openai/gpt-oss-120b")
+        groq_timeout = _get_config_int("GROQ_SCHEMA_TIMEOUT_SECONDS", 10)
         ollama_url = _get_config_var("OLLAMA_BASE_URL", "http://localhost:11434")
         ollama_model = _get_config_var("OLLAMA_MODEL", "qwen3:8b")
+        ollama_timeout = _get_config_int("OLLAMA_SCHEMA_TIMEOUT_SECONDS", 30)
+        schema_tokens = _get_config_int("LLM_SCHEMA_MAX_TOKENS", 1400, minimum=128)
 
         sys_prompt = (
             "You are an expert geographical data engineer for time-series forecasting systems. "
@@ -676,7 +844,9 @@ def classify_geographic_columns_llm(
             "4. Columns representing a summary or sum total across areas (e.g., Total, All, National, Overall) should have geographic_level=\"aggregate_total\"."
         )
 
-        user_prompt = f"AVAILABLE COLUMNS IN DATASET:\n{json.dumps(remaining_cols)}\n\n"
+        user_prompt = f"DOMAIN: {norm_domain}\nAVAILABLE COLUMNS IN DATASET:\n{json.dumps(remaining_cols)}\n\n"
+        if column_dtypes:
+            user_prompt += f"COLUMN DATA TYPES:\n{json.dumps({str(c): str(column_dtypes[c]) for c in remaining_cols if c in column_dtypes})}\n\n"
         if sample_data:
             filtered_samples = {c: sample_data[c] for c in remaining_cols if c in sample_data}
             if filtered_samples:
@@ -684,43 +854,58 @@ def classify_geographic_columns_llm(
         user_prompt += "Return compact single-line JSON mapping of geographic classification:"
 
         raw_response = None
+        provider_used = None
         if groq_key and groq_key.strip():
             raw_response = call_groq_api(
                 groq_key.strip(),
                 groq_model,
                 sys_prompt,
                 user_prompt,
-                timeout=6,
-                max_tokens=1400,
+                timeout=groq_timeout,
+                max_tokens=schema_tokens,
+                json_mode=True,
             )
+            if raw_response:
+                provider_used = "groq"
 
         if not raw_response and check_ollama_model_available(ollama_url, ollama_model):
-            raw_response = call_ollama_api(ollama_url, ollama_model, sys_prompt, user_prompt)
+            raw_response = call_ollama_api(
+                ollama_url,
+                ollama_model,
+                sys_prompt,
+                user_prompt,
+                timeout=ollama_timeout,
+                num_predict=schema_tokens,
+                json_mode=True,
+            )
+            if raw_response:
+                provider_used = "ollama"
 
         llm_parsed_cols: set[str] = set()
         if raw_response:
-            try:
-                cleaned_raw = re.sub(r"```(?:json)?", "", raw_response, flags=re.IGNORECASE).replace("```", "").strip()
-                json_match = re.search(r"\{[\s\S]*\}", cleaned_raw)
-                if json_match:
-                    candidate_json = re.sub(r",\s*([}\]])", r"\1", json_match.group(0))
-                    parsed = json.loads(candidate_json, strict=False)
-                    if isinstance(parsed, dict):
-                        for col_name, meta in parsed.items():
-                            if col_name in valid_cols_set and isinstance(meta, dict):
-                                is_geo = bool(meta.get("is_geographic", False))
-                                geo_lvl = str(meta.get("geographic_level", "none")).lower()
-                                conf = float(meta.get("confidence", 0.0))
-                                if conf >= 0.5:
-                                    results[col_name] = {
-                                        "is_geographic": is_geo,
-                                        "geographic_level": geo_lvl if is_geo else "none",
-                                        "confidence": min(1.0, conf),
-                                        "method": "llm_semantic",
-                                    }
-                                    llm_parsed_cols.add(col_name)
-            except Exception as err:
-                logger.warning(f"Failed to parse LLM geographic classification response: {err}")
+            parsed = _parse_llm_json_object(raw_response)
+            if parsed is None:
+                logger.warning("Failed to parse LLM geographic classification JSON response (provider=%s).", provider_used)
+            else:
+                for col_name, meta in parsed.items():
+                    if col_name not in valid_cols_set or not isinstance(meta, dict):
+                        continue
+                    is_geo = bool(meta.get("is_geographic", False))
+                    geo_lvl = str(meta.get("geographic_level", "none")).lower()
+                    try:
+                        conf = float(meta.get("confidence", 0.0))
+                    except (TypeError, ValueError):
+                        conf = 0.0
+                    if conf >= 0.5:
+                        results[col_name] = {
+                            "is_geographic": is_geo,
+                            "geographic_level": geo_lvl if is_geo else "none",
+                            "confidence": min(1.0, conf),
+                            "method": "llm_semantic",
+                            "provider": provider_used,
+                        }
+                        llm_parsed_cols.add(col_name)
+                should_cache = bool(llm_parsed_cols)
 
         # Deterministic fallback ONLY for columns still unclassified
         for col in remaining_cols:
@@ -754,10 +939,293 @@ def classify_geographic_columns_llm(
                         "method": "rule_fallback",
                     }
 
+    if should_cache:
+        with _cache_lock():
+            if len(_LLM_SCHEMA_CACHE) >= _MAX_LLM_SCHEMA_CACHE:
+                _LLM_SCHEMA_CACHE.pop(next(iter(_LLM_SCHEMA_CACHE)))
+            _LLM_SCHEMA_CACHE[cache_key] = {k: dict(v) for k, v in results.items()}
+
+    return results
+
+
+ALLOWED_SEMANTIC_ROLES = frozenset({
+    "timestamp",
+    "target",
+    "numeric_predictor",
+    "categorical_predictor",
+    "identifier",
+    "geographic",
+    "weather",
+    "calendar",
+    "ignore_pii",
+})
+
+_PII_NAME_MARKERS = (
+    "email", "e_mail", "phone", "mobile", "tel", "cell", "ssn", "sin",
+    "passport", "license", "credit_card", "card_no", "card_num", "account",
+    "address", "street", "postal", "zip", "pincode", "dob", "birth",
+    "first_name", "last_name", "full_name", "customer_name", "user_name",
+    "username", "person", "password", "secret", "token", "ip_address",
+)
+_EMAIL_RE = re.compile(r"\b([A-Za-z0-9._%+-])([A-Za-z0-9._%+-]*)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
+_SSN_RE = re.compile(r"\b\d{3}[-\s]?\d{2}[-\s]?\d{4}\b")
+_IP_RE = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b")
+_LONG_DIGITS_RE = re.compile(r"(?:\+?\d[\d\s\-().]{5,}\d)")
+
+
+def mask_sample_value(column_name: str, value: Any) -> str:
+    """Mask potential PII before sending compact sample values to an LLM."""
+    text = str(value).strip()
+    if not text:
+        return ""
+
+    norm_col = _norm_schema_col(column_name)
+    is_pii_col = any(marker in norm_col for marker in _PII_NAME_MARKERS)
+
+    if _EMAIL_RE.search(text):
+        text = _EMAIL_RE.sub(lambda m: f"{m.group(1)}***@{m.group(3)}", text)
+        return text[:48]
+    if _SSN_RE.search(text):
+        return "<REDACTED_SSN>"
+    if _IP_RE.search(text):
+        return "<REDACTED_IP>"
+
+    if is_pii_col:
+        return "<REDACTED_PII>"
+
+    digits_only = re.sub(r"\D", "", text)
+    if len(digits_only) >= 7 and _LONG_DIGITS_RE.search(text) and "." not in text:
+        return f"***{digits_only[-2:]}"
+
+    return text[:48]
+
+
+def build_compact_column_metadata(
+    df: Any,
+    columns: list[str] | None = None,
+    *,
+    max_samples: int = 3,
+) -> list[dict[str, Any]]:
+    """Build compact, PII-masked column metadata summaries without sending full data."""
+    if df is None or getattr(df, "columns", None) is None:
+        return []
+
+    target_cols = [str(c) for c in (columns if columns is not None else list(df.columns))]
+    n_rows = int(len(df))
+    metadata: list[dict[str, Any]] = []
+
+    for col in target_cols[:50]:
+        if col not in df.columns:
+            continue
+        series = df[col]
+        if isinstance(series, type(df)):
+            series = series.iloc[:, 0]
+        non_null = series.dropna()
+        missing_count = max(0, n_rows - int(len(non_null)))
+        missing_pct = round((missing_count / n_rows) * 100.0, 2) if n_rows > 0 else 0.0
+        unique_count = int(non_null.nunique()) if not non_null.empty else 0
+
+        masked_samples: list[str] = []
+        seen_samples: set[str] = set()
+        for val in non_null.head(25).tolist():
+            masked = mask_sample_value(col, val)
+            if masked and masked not in seen_samples:
+                seen_samples.add(masked)
+                masked_samples.append(masked)
+            if len(masked_samples) >= max_samples:
+                break
+
+        metadata.append({
+            "column": col,
+            "dtype": str(series.dtype),
+            "missing_pct": missing_pct,
+            "unique_count": unique_count,
+            "samples": masked_samples,
+        })
+
+    return metadata
+
+
+def classify_dataset_columns_llm(
+    column_metadata: list[dict[str, Any]],
+    *,
+    domain: str | None = None,
+    unresolved_columns: list[str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Classify unresolved dataset columns in ONE batched LLM call with PII-safe metadata.
+
+    Reuses Phase A Groq -> Ollama -> empty deterministic fallback and _LLM_SCHEMA_CACHE.
+    """
+    if not column_metadata:
+        return {}
+
+    sanitized_meta: list[dict[str, Any]] = []
+    valid_cols_set: set[str] = set()
+    col_dtypes: dict[str, str] = {}
+    for entry in column_metadata[:50]:
+        if not isinstance(entry, dict):
+            continue
+        col = str(entry.get("column") or "").strip()
+        if not col:
+            continue
+        valid_cols_set.add(col)
+        dtype_str = str(entry.get("dtype") or "object")
+        col_dtypes[col] = dtype_str
+        raw_samples = entry.get("samples") or []
+        masked_samples = [
+            mask_sample_value(col, s)
+            for s in (list(raw_samples)[:3] if isinstance(raw_samples, (list, tuple)) else [])
+            if str(s).strip()
+        ]
+        try:
+            missing_pct = round(float(entry.get("missing_pct", 0.0)), 2)
+        except (TypeError, ValueError):
+            missing_pct = 0.0
+        try:
+            unique_count = int(entry.get("unique_count", 0))
+        except (TypeError, ValueError):
+            unique_count = 0
+
+        sanitized_meta.append({
+            "column": col,
+            "dtype": dtype_str,
+            "missing_pct": missing_pct,
+            "unique_count": unique_count,
+            "samples": masked_samples[:3],
+        })
+
+    if not sanitized_meta:
+        return {}
+
+    all_cols = [m["column"] for m in sanitized_meta]
+    target_unresolved = [str(c) for c in (unresolved_columns or all_cols) if str(c) in valid_cols_set]
+    if not target_unresolved:
+        return {}
+
+    norm_domain = str(domain or "generic").strip().lower() or "generic"
+    cache_key = (
+        "batched_column_roles",
+        norm_domain,
+        _schema_cache_col_key(all_cols, col_dtypes),
+        tuple(sorted(target_unresolved)),
+    )
     with _cache_lock():
-        if len(_LLM_SCHEMA_CACHE) >= _MAX_LLM_SCHEMA_CACHE:
-            _LLM_SCHEMA_CACHE.pop(next(iter(_LLM_SCHEMA_CACHE)))
-        _LLM_SCHEMA_CACHE[cache_key] = {k: dict(v) for k, v in results.items()}
+        cached = _LLM_SCHEMA_CACHE.get(cache_key)
+        if cached is not None:
+            logger.debug("LLM batched column role cache hit (domain=%s, unresolved=%d)", norm_domain, len(target_unresolved))
+            return {k: dict(v) for k, v in cached.items()}
+
+    groq_key = _get_config_var("GROQ_API_KEY")
+    groq_model = _get_config_var("GROQ_MODEL", "openai/gpt-oss-120b")
+    groq_timeout = _get_config_int("GROQ_SCHEMA_TIMEOUT_SECONDS", 10)
+    ollama_url = _get_config_var("OLLAMA_BASE_URL", "http://localhost:11434")
+    ollama_model = _get_config_var("OLLAMA_MODEL", "qwen3:8b")
+    ollama_timeout = _get_config_int("OLLAMA_SCHEMA_TIMEOUT_SECONDS", 30)
+    schema_tokens = _get_config_int("LLM_SCHEMA_MAX_TOKENS", 1400, minimum=256)
+
+    sys_prompt = (
+        "You are an expert time-series data engineer classifying unfamiliar dataset columns. "
+        "Classify each requested unresolved column into ONE role from this exact allowed list: "
+        f"{sorted(ALLOWED_SEMANTIC_ROLES)}.\n"
+        "RULES:\n"
+        "1. ONLY output columns that appear verbatim in UNRESOLVED_COLUMNS.\n"
+        "2. Never invent column names.\n"
+        "3. Mark PII columns (names, emails, phones, SSNs, addresses, DOB) as 'ignore_pii' and IDs/keys as 'identifier'.\n"
+        "4. Mark demand/load/sales/revenue/consumption metrics appropriately as 'target' for the specified domain.\n"
+        "5. Output ONLY a JSON object: "
+        '{"mappings": [{"column": "<exact_name>", "role": "<allowed_role>", '
+        '"semantic_family": "<short_family>", "confidence": 0.0, "reason": "<brief_reason>"}]}.'
+    )
+    user_prompt = (
+        f"DOMAIN: {norm_domain}\n"
+        f"UNRESOLVED_COLUMNS: {json.dumps(target_unresolved)}\n"
+        f"COMPACT_COLUMN_METADATA:\n{json.dumps(sanitized_meta)}\n\n"
+        "Return strict JSON matching the schema above:"
+    )
+
+    raw_response = None
+    provider_used = None
+    if groq_key and groq_key.strip():
+        raw_response = call_groq_api(
+            groq_key.strip(),
+            groq_model,
+            sys_prompt,
+            user_prompt,
+            timeout=groq_timeout,
+            max_tokens=schema_tokens,
+            json_mode=True,
+        )
+        if raw_response:
+            provider_used = "groq"
+
+    if not raw_response and check_ollama_model_available(ollama_url, ollama_model):
+        raw_response = call_ollama_api(
+            ollama_url,
+            ollama_model,
+            sys_prompt,
+            user_prompt,
+            timeout=ollama_timeout,
+            num_predict=schema_tokens,
+            json_mode=True,
+        )
+        if raw_response:
+            provider_used = "ollama"
+
+    results: dict[str, dict[str, Any]] = {}
+    parsed_successfully = False
+    unresolved_set = set(target_unresolved)
+
+    if raw_response:
+        parsed = _parse_llm_json_object(raw_response)
+        if parsed is None:
+            logger.warning("Failed to parse LLM batched column role JSON (provider=%s).", provider_used)
+        else:
+            parsed_successfully = True
+            raw_items: list[dict[str, Any]] = []
+            if isinstance(parsed.get("mappings"), list):
+                raw_items = [x for x in parsed["mappings"] if isinstance(x, dict)]
+            elif isinstance(parsed.get("columns"), list):
+                raw_items = [x for x in parsed["columns"] if isinstance(x, dict)]
+            else:
+                for key, val in parsed.items():
+                    if isinstance(val, dict):
+                        item = dict(val)
+                        item.setdefault("column", key)
+                        raw_items.append(item)
+
+            for item in raw_items:
+                col = str(item.get("column") or "").strip()
+                role = str(item.get("role") or "").strip().lower()
+                if col not in valid_cols_set or col not in unresolved_set:
+                    continue
+                if role not in ALLOWED_SEMANTIC_ROLES:
+                    continue
+                try:
+                    conf = float(item.get("confidence", 0.0))
+                except (TypeError, ValueError):
+                    conf = 0.0
+                conf = max(0.0, min(1.0, conf))
+                if conf < 0.50:
+                    continue
+                semantic_family = str(item.get("semantic_family") or role).strip() or role
+                reason = str(item.get("reason") or f"Batched LLM semantic classification as '{role}'").strip()
+                results[col] = {
+                    "column": col,
+                    "role": role,
+                    "semantic_family": semantic_family,
+                    "confidence": round(conf, 4),
+                    "reason": reason[:200],
+                    "method": "llm_batched_semantic",
+                    "provider": provider_used,
+                }
+
+    if parsed_successfully:
+        with _cache_lock():
+            if len(_LLM_SCHEMA_CACHE) >= _MAX_LLM_SCHEMA_CACHE:
+                _LLM_SCHEMA_CACHE.pop(next(iter(_LLM_SCHEMA_CACHE)))
+            _LLM_SCHEMA_CACHE[cache_key] = {k: dict(v) for k, v in results.items()}
+    elif not raw_response:
+        logger.info("Batched schema LLM unavailable; using deterministic fallback (unresolved=%d).", len(target_unresolved))
 
     return results
 

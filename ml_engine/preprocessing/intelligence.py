@@ -19,19 +19,23 @@ TIME_NAME_KEYWORDS = {
     "sales_date", "created_at", "updated_at", "event_time", "event_date",
     "invoicedate", "orderdate", "transactiondate", "date_time", "datehour",
     "date_hour", "period", "timestamp_utc", "time_stamp", "ds",
+    "txn_date", "txn_datetime", "tx_date", "txdate", "trans_date",
+    "recorded_at", "recorded_ts",
 }
 
 RETAIL_TARGET_KEYWORDS = {
     "sales", "quantity", "qty", "units", "units_sold", "quantity_sold",
     "sales_units", "demand", "demand_units", "orders", "order_count",
     "revenue", "amount", "sale_amount", "volume", "sales_revenue", "total_sales",
-    "item_count", "item_qty", "units_sold_qty",
+    "net_revenue", "item_count", "item_qty", "units_sold_qty",
 }
 
 ELECTRICITY_TARGET_KEYWORDS = {
     "load", "demand", "demand_mw", "power", "consumption", "energy", "usage",
     "grid_load", "grid_load_mw", "hourly_demand_met_mw", "hourly_demand_met",
     "load_mw", "demand_met", "mw", "kwh", "mwh", "energy_consumption",
+    "power_consumed", "energy_consumed", "electricity_consumed", "power_usage",
+    "electricity_usage", "electricity_demand", "electricity_consumption", "power_consumption",
 }
 
 PRICE_KEYWORDS = {
@@ -60,6 +64,7 @@ ID_KEYWORDS = {
     "id", "no", "number", "code", "sku", "key", "index", "customer", "invoice",
     "stock", "product", "store", "item", "user", "order_id", "invoice_no",
     "stock_code", "customer_id", "invoiceno", "stockcode", "customerid",
+    "outlet", "outlet_id", "branch_id", "meter_id", "facility_id", "site_id",
 }
 
 EXCLUDED_PERSONAL_OR_IDENTIFIER_KEYWORDS = {
@@ -81,7 +86,7 @@ SEMANTIC_FAMILIES = {
         "description": "Date / Timestamp temporal index",
     },
     "sales_revenue": {
-        "keywords": {"sales", "revenue", "amount", "sales_amount", "sale_amount", "total_sales", "grand_total", "order_value", "billing_amount", "gross_amount", "turnover", "sales_revenue", "revenue_inr", "price_total"},
+        "keywords": {"sales", "revenue", "net_revenue", "amount", "sales_amount", "sale_amount", "total_sales", "grand_total", "order_value", "billing_amount", "gross_amount", "turnover", "sales_revenue", "revenue_inr", "price_total"},
         "description": "Monetary Sales & Revenue",
     },
     "units_quantity": {
@@ -101,11 +106,20 @@ SEMANTIC_FAMILIES = {
         "description": "Discount & Promotional Incentive",
     },
     "temperature_climate": {
-        "keywords": {"temperature", "temp", "avg_temp", "temperature_c", "temperature_f", "ambient_temp", "weather_temp", "rainfall_mm", "humidity_pct"},
+        "keywords": {
+            "temperature", "temp", "temp_c", "temp_f", "avg_temp", "temperature_c", "temperature_f",
+            "ambient_temp", "weather_temp", "rainfall_mm", "rainfall", "precip", "precipitation",
+            "humidity_pct", "humidity", "wind_spd", "wind_speed", "windspeed", "pressure",
+            "cloud_cover", "irradiance", "ghi", "dni",
+        },
         "description": "Weather & Climate Conditions",
     },
     "holiday_event": {
-        "keywords": {"holiday", "is_holiday", "holiday_flag", "festival", "event_flag", "holiday_name", "festival_flag", "payday_week", "is_weekend"},
+        "keywords": {
+            "holiday", "is_holiday", "holiday_flag", "festival", "event_flag", "holiday_name",
+            "festival_flag", "payday_week", "payday", "is_weekend", "weekend", "weekday",
+            "day_of_week", "day_before_holiday", "day_after_holiday", "month", "quarter", "season", "season_code",
+        },
         "description": "Holiday / Calendar Event Flag",
     },
     "geography": {
@@ -266,16 +280,26 @@ def match_semantic_features(df: pd.DataFrame, domain: str = "retail") -> dict[st
                 desc = SEMANTIC_FAMILIES[best_family]["description"]
                 reason = f"Matched '{best_family}' ({desc}) based on column name '{col_str}'"
 
-        # 3. ID / High cardinality check
+        # 3. ID / High cardinality check (safely tolerate unhashable nested objects)
         if matched_family in {"generic_numeric", "generic_categorical"} and not non_null.empty:
-            unique_ratio = non_null.nunique() / len(non_null)
-            is_id_name = any(clean == kw or clean_no_sep == kw.replace("_", "") for kw in ID_KEYWORDS) or any(
-                kw in clean for kw in {"id", "no", "code", "sku"}
-            )
-            if is_id_name or (unique_ratio > 0.85 and n_rows > 30 and matched_family != "geography"):
-                matched_family = "identifier"
-                confidence = 0.85
-                reason = f"Identified entity ID column based on name/high uniqueness ratio ({unique_ratio:.2f})"
+            if non_null.head(50).map(lambda v: isinstance(v, (dict, list, set, tuple, bytes))).any():
+                matched_family = "unsupported_object"
+                confidence = 0.90
+                reason = f"Unsupported nested/complex object dtype in '{col_str}'"
+            else:
+                try:
+                    unique_ratio = non_null.nunique() / len(non_null)
+                    is_id_name = any(clean == kw or clean_no_sep == kw.replace("_", "") for kw in ID_KEYWORDS) or any(
+                        kw in clean for kw in {"id", "no", "code", "sku"}
+                    )
+                    if is_id_name or (unique_ratio > 0.85 and n_rows > 30 and matched_family != "geography"):
+                        matched_family = "identifier"
+                        confidence = 0.85
+                        reason = f"Identified entity ID column based on name/high uniqueness ratio ({unique_ratio:.2f})"
+                except TypeError:
+                    matched_family = "unsupported_object"
+                    confidence = 0.90
+                    reason = f"Unsupported unhashable object dtype in '{col_str}'"
 
         matches[col_str] = {
             "column_name": col_str,
@@ -463,20 +487,38 @@ def classify_columns(
             continue
 
         # Strict feature governance for personal information & identifiers
-        is_personal_or_id = any(clean == kw or clean.replace("_", "") == kw.replace("_", "") for kw in EXCLUDED_PERSONAL_OR_IDENTIFIER_KEYWORDS)
+        clean_tokens = set(clean.split("_"))
+        pii_token_match = bool(clean_tokens & {
+            "email", "phone", "mobile", "ssn", "passport", "dob", "credit", "card",
+            "firstname", "lastname", "fullname", "username", "outlet", "branch", "meter",
+        }) or any(clean.endswith(sfx) or f"_{sfx}" in clean for sfx in ("_id", "email", "phone", "ssn", "passport"))
+        is_personal_or_id = any(
+            clean == kw or clean.replace("_", "") == kw.replace("_", "")
+            for kw in EXCLUDED_PERSONAL_OR_IDENTIFIER_KEYWORDS
+        ) or pii_token_match
         if is_personal_or_id:
             ignored_cols.append(col_str)
             ignored_reasons[col_str] = "Personal attribute or identifier excluded from model predictors"
             continue
 
         if pd.api.types.is_numeric_dtype(series):
-            if series.nunique(dropna=True) <= 1:
+            if series.replace([np.inf, -np.inf], np.nan).nunique(dropna=True) <= 1:
                 ignored_cols.append(col_str)
                 ignored_reasons[col_str] = "Constant column with single value"
             else:
                 numeric_cols.append(col_str)
         else:
-            unique_count = series.nunique(dropna=True)
+            sample_non_null = series.dropna().head(50)
+            if not sample_non_null.empty and sample_non_null.map(lambda v: isinstance(v, (dict, list, set, tuple, bytes))).any():
+                ignored_cols.append(col_str)
+                ignored_reasons[col_str] = "Unsupported nested/complex object dtype excluded from predictors"
+                continue
+            try:
+                unique_count = series.nunique(dropna=True)
+            except TypeError:
+                ignored_cols.append(col_str)
+                ignored_reasons[col_str] = "Unsupported unhashable object dtype excluded from predictors"
+                continue
             unique_ratio = unique_count / n_rows if n_rows > 0 else 0
 
             if unique_ratio > 0.85 and n_rows > 30 and col_str not in geographic_cols:
@@ -502,28 +544,41 @@ def clean_and_impute_missing_values(
     target_col: str | None = None,
     domain: str = "retail",
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
-    """Perform deterministic missing-value imputation and invalid date/target row removal."""
+    """Perform deterministic missing-value imputation and invalid date/target row removal without silent predictor loss."""
     working_df = df.copy()
-    missing_before = int(working_df.isna().sum().sum())
-    initial_rows = len(working_df)
+    # Normalize infinite numeric entries to NaN first so they are counted and imputed/cleaned safely
+    inf_replaced = 0
+    for col in working_df.select_dtypes(include="number").columns:
+        vals = working_df[col].to_numpy(dtype="float64", na_value=np.nan)
+        inf_cnt = int(np.isinf(vals).sum())
+        if inf_cnt > 0:
+            inf_replaced += inf_cnt
+            working_df[col] = working_df[col].replace([np.inf, -np.inf], np.nan)
 
+    missing_before = int(working_df.isna().sum().sum())
     rows_removed = 0
+    rows_removed_invalid_dates = 0
+    rows_removed_invalid_target = 0
 
     # 1. Clean Time Column
     if time_col and time_col in working_df.columns:
         parsed_dates = fast_to_datetime(working_df[time_col], errors="coerce")
         invalid_dates_mask = parsed_dates.isna()
         if invalid_dates_mask.any():
-            rows_removed += int(invalid_dates_mask.sum())
+            removed_cnt = int(invalid_dates_mask.sum())
+            rows_removed += removed_cnt
+            rows_removed_invalid_dates = removed_cnt
             working_df = working_df[~invalid_dates_mask].copy()
             working_df[time_col] = parsed_dates[~invalid_dates_mask]
 
-    # 2. Clean Target Column
+    # 2. Clean Target Column (only remove rows where target itself is missing/invalid; never drop on predictor NaNs)
     if target_col and target_col in working_df.columns:
-        numeric_target = pd.to_numeric(working_df[target_col], errors="coerce")
+        numeric_target = pd.to_numeric(working_df[target_col], errors="coerce").replace([np.inf, -np.inf], np.nan)
         invalid_target_mask = numeric_target.isna()
         if invalid_target_mask.any():
-            rows_removed += int(invalid_target_mask.sum())
+            removed_cnt = int(invalid_target_mask.sum())
+            rows_removed += removed_cnt
+            rows_removed_invalid_target = removed_cnt
             working_df = working_df[~invalid_target_mask].copy()
             working_df[target_col] = numeric_target[~invalid_target_mask]
 
@@ -546,9 +601,12 @@ def clean_and_impute_missing_values(
             continue
         s = working_df[col]
         if s.isna().any():
-            mode_val = s.mode()
-            fill_val = mode_val.iloc[0] if not mode_val.empty else "Unknown"
-            working_df[col] = s.fillna(fill_val)
+            try:
+                mode_val = s.mode()
+                fill_val = mode_val.iloc[0] if not mode_val.empty else "Unknown"
+                working_df[col] = s.fillna(fill_val)
+            except TypeError:
+                pass
 
     missing_after = int(working_df.isna().sum().sum())
     missing_handled = missing_before - missing_after
@@ -556,7 +614,10 @@ def clean_and_impute_missing_values(
     report = {
         "missing_values_before": missing_before,
         "missing_values_handled": max(0, missing_handled),
+        "infinite_values_handled": inf_replaced,
         "rows_removed_due_to_invalid_data": rows_removed,
+        "rows_removed_invalid_dates": rows_removed_invalid_dates,
+        "rows_removed_invalid_target": rows_removed_invalid_target,
         "missing_values_after": missing_after,
     }
 
@@ -567,17 +628,27 @@ def analyze_forecasting_suitability(
     df: pd.DataFrame,
     domain: str = "retail",
     requested_target: str | None = None,
+    *,
+    schema_res: Any | None = None,
 ) -> dict[str, Any]:
     """Perform thorough forecasting suitability analysis and classify dataset as SUITABLE, SUITABLE_WITH_WARNINGS, or UNSUITABLE."""
+    from .feature_discovery import analyze_temporal_consistency, discover_features_and_resolve_schema
+
     domain_clean = (domain or "retail").lower().strip()
     n_rows = len(df)
     n_cols = len(df.columns)
     warnings: list[str] = []
     reasons: list[str] = []
 
-    time_col, time_candidates, time_conf = detect_time_column(df)
-    target_col, target_candidates, target_conf = detect_target_column(df, domain=domain)
+    if schema_res is None:
+        schema_res = discover_features_and_resolve_schema(
+            df,
+            domain=domain_clean,
+            explicit_target=requested_target,
+        )
 
+    time_col = schema_res.time_column
+    target_col = schema_res.target_column
     if requested_target and requested_target in df.columns:
         target_col = requested_target
 
@@ -591,55 +662,73 @@ def analyze_forecasting_suitability(
     if n_cols < 2:
         reasons.append(f"Dataset has only {n_cols} column; minimum 2 required (date/time index and target variable).")
 
-    # 3. Check Time Column & Timestamp Uniqueness Quality
-    unique_timestamps = 0
-    dup_timestamps = 0
-    uniqueness_ratio = 0.0
+    # 3. Check Time Column, Uniqueness, Invalid Dates & Frequency Consistency
+    temporal_info = analyze_temporal_consistency(df, time_col)
+    unique_timestamps = temporal_info["unique_timestamps"]
+    dup_timestamps = temporal_info["duplicate_timestamps"]
+    uniqueness_ratio = round(float(unique_timestamps / n_rows), 4) if n_rows > 0 else 0.0
+    freq_str = temporal_info["frequency"]
 
-    if not time_col:
+    if not time_col or time_col not in df.columns:
         reasons.append("No valid chronological date/time column detected in dataset.")
     else:
-        parsed_dates = fast_to_datetime(df[time_col], errors="coerce")
-        unique_timestamps = int(parsed_dates.nunique())
-        dup_timestamps = int(parsed_dates.duplicated().sum())
-        uniqueness_ratio = round(float(unique_timestamps / n_rows), 4) if n_rows > 0 else 0.0
+        if temporal_info["invalid_timestamp_ratio"] >= 0.50:
+            reasons.append(
+                f"Timestamp column '{time_col}' has {temporal_info['invalid_timestamp_ratio']*100:.1f}% invalid or unparseable dates."
+            )
+        elif temporal_info["invalid_timestamp_count"] > 0:
+            warnings.append(
+                f"Timestamp column '{time_col}' has {temporal_info['invalid_timestamp_count']} unparseable date row(s)."
+            )
 
         if dup_timestamps > 0:
-            warnings.append(f"Transaction-level data detected: {dup_timestamps} observations share the same timestamp. They will be aggregated to the forecasting frequency.")
+            warnings.append(
+                f"Transaction-level data detected: {dup_timestamps} observations share the same timestamp. "
+                "They will be aggregated to the forecasting frequency."
+            )
 
-
-        # Extremely low timestamp uniqueness check (< 5 unique timestamps)
         if n_rows >= 30 and unique_timestamps < 5:
-            reasons.append("Dataset is not suitable for reliable time-series forecasting. The selected timestamp column contains insufficient unique temporal observations. Please upload a dataset with adequate temporal coverage.")
+            reasons.append(
+                "Dataset is not suitable for reliable time-series forecasting. "
+                "The selected timestamp column contains insufficient unique temporal observations. "
+                "Please upload a dataset with adequate temporal coverage."
+            )
 
+        if temporal_info["is_irregular"]:
+            warnings.append(
+                f"Irregular or inconsistent temporal frequency detected (regularity {temporal_info['regularity_ratio']*100:.0f}%)."
+            )
 
-        valid_dates = parsed_dates.dropna().sort_values()
-        if len(valid_dates) > 1:
-            diffs = valid_dates.diff().dropna()
-            mode_diff = diffs.mode()
-            freq_str = f"Interval ~{mode_diff.iloc[0]}" if not mode_diff.empty else "Irregular"
-        else:
-            freq_str = "Unknown"
-
-    # 4. Check Target Column
+    # 4. Check Target Column (numeric, finite, variance, missingness, ambiguity)
     target_stats: dict[str, Any] = {}
-    if not target_col or target_col not in df.columns:
-        # Check if constant target column was rejected
-        constant_cols = [c for c in df.select_dtypes(include="number").columns if c not in (time_col,) and df[c].nunique() <= 1]
+    if not target_col or (target_col not in df.columns and not getattr(schema_res, "is_multiseries", False)):
+        constant_cols = [
+            c for c in df.select_dtypes(include="number").columns
+            if c != time_col and df[c].replace([np.inf, -np.inf], np.nan).dropna().nunique() <= 1
+        ]
         if constant_cols:
-            reasons.append(f"Target column '{constant_cols[0]}' has zero variance (constant value {df[constant_cols[0]].iloc[0] if not df.empty else 0}).")
+            val_sample = df[constant_cols[0]].iloc[0] if not df.empty else 0
+            reasons.append(f"Target column '{constant_cols[0]}' has zero variance (constant value {val_sample}).")
         else:
             reasons.append(f"No valid numeric target column detected for {domain_clean.capitalize()} domain.")
-    else:
-        target_s = pd.to_numeric(df[target_col], errors="coerce").dropna()
+    elif target_col in df.columns:
+        raw_target_num = pd.to_numeric(df[target_col], errors="coerce")
+        inf_count = int(np.isinf(raw_target_num.to_numpy(dtype="float64", na_value=np.nan)).sum())
+        target_s = raw_target_num.replace([np.inf, -np.inf], np.nan).dropna()
         if target_s.empty:
-            reasons.append(f"Target column '{target_col}' contains zero numeric values.")
+            reasons.append(f"Target column '{target_col}' contains zero finite numeric values.")
         else:
             mean_val = float(target_s.mean())
             std_val = float(target_s.std())
             min_val = float(target_s.min())
             max_val = float(target_s.max())
             nunique = int(target_s.nunique())
+            outlier_cnt = 0
+            if len(target_s) >= 8:
+                q1, q3 = float(target_s.quantile(0.25)), float(target_s.quantile(0.75))
+                iqr = q3 - q1
+                if iqr > 0:
+                    outlier_cnt = int(((target_s < (q1 - 1.5 * iqr)) | (target_s > (q3 + 1.5 * iqr))).sum())
 
             target_stats = {
                 "mean": round(mean_val, 4),
@@ -648,6 +737,8 @@ def analyze_forecasting_suitability(
                 "max": round(max_val, 4),
                 "nunique": nunique,
                 "missing_count": int(df[target_col].isna().sum()),
+                "inf_count": inf_count,
+                "outlier_count": outlier_cnt,
             }
 
             if nunique <= 1 or math.isnan(std_val) or std_val == 0:
@@ -655,11 +746,20 @@ def analyze_forecasting_suitability(
             elif std_val / (abs(mean_val) + 1e-8) < 0.001:
                 warnings.append(f"Target column '{target_col}' has near-zero variation over time.")
 
-            missing_ratio = df[target_col].isna().mean()
+            if inf_count > 0:
+                warnings.append(f"Target column '{target_col}' contained {inf_count} infinite (+/-inf) value(s).")
+            if outlier_cnt > 0:
+                warnings.append(f"Target column '{target_col}' contains {outlier_cnt} statistical outlier(s) (IQR 1.5x rule).")
+
+            missing_ratio = float(raw_target_num.replace([np.inf, -np.inf], np.nan).isna().mean())
             if missing_ratio > 0.5:
                 reasons.append(f"Target column '{target_col}' has >50% missing values ({missing_ratio*100:.1f}%).")
             elif missing_ratio > 0.1:
                 warnings.append(f"Target column '{target_col}' has {missing_ratio*100:.1f}% missing values.")
+
+    for w in getattr(schema_res, "validation_warnings", []):
+        if w not in warnings:
+            warnings.append(w)
 
     # 5. Classify Suitability
     if len(reasons) > 0:
@@ -697,6 +797,8 @@ def analyze_forecasting_suitability(
         "unique_timestamps": unique_timestamps,
         "duplicate_timestamps": dup_timestamps,
         "timestamp_uniqueness_ratio": uniqueness_ratio,
+        "detected_frequency": freq_str,
+        "temporal_consistency": temporal_info,
         "detected_time_column": time_col,
         "detected_target_column": target_col,
         "target_statistics": target_stats,
@@ -814,12 +916,20 @@ def profile_dataset(df: pd.DataFrame, domain: str = "retail", requested_target: 
     # Missing value cleaning & report
     cleaned_df, missing_report = clean_and_impute_missing_values(eval_df, time_col=eval_time, target_col=eval_target, domain=domain_clean)
 
-    suitability = analyze_forecasting_suitability(cleaned_df, domain=domain_clean, requested_target=eval_target)
+    suitability = analyze_forecasting_suitability(
+        cleaned_df,
+        domain=domain_clean,
+        requested_target=eval_target,
+        schema_res=None if schema_res.is_multiseries else schema_res,
+    )
     suitability["detected_time_column"] = time_col
     suitability["detected_target_column"] = target_col
     classifications = classify_columns(working_df, time_column=time_col, target_column=target_col if target_col in working_df.columns else None)
 
-    exact_dup_count = int(df.duplicated().sum())
+    try:
+        exact_dup_count = int(df.duplicated().sum())
+    except TypeError:
+        exact_dup_count = 0
     dup_timestamp_count = suitability.get("duplicate_timestamps", 0)
     unique_timestamps = suitability.get("unique_timestamps", 0)
 
@@ -851,6 +961,12 @@ def profile_dataset(df: pd.DataFrame, domain: str = "retail", requested_target: 
         "is_ambiguous_target": schema_res.is_ambiguous_target,
         "ambiguous_targets": schema_res.ambiguous_targets,
         "column_roles": schema_res.column_roles,
+        "semantic_mappings": getattr(schema_res, "semantic_mappings", {}),
+        "confirmation_required_columns": getattr(schema_res, "confirmation_required_columns", []),
+        "data_quality_summary": getattr(schema_res, "data_quality_summary", {}),
+        "actionable_hints": getattr(schema_res, "actionable_hints", []),
+        "temporal_frequency": getattr(schema_res, "temporal_frequency", "unknown"),
+        "is_chronological": getattr(schema_res, "is_chronological", False),
         "canonical_mapping": schema_res.canonical_mapping,
         "reverse_mapping": schema_res.reverse_mapping,
         "unique_timestamps": unique_timestamps,

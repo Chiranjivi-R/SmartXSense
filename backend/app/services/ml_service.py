@@ -870,6 +870,18 @@ def resolve_dynamic_features_and_context(payload: dict[str, Any]) -> tuple[Path,
     # Priority 2: Demo Datasets
     raw_key = dataset_id or features_dir_input or ("demo_retail" if domain == "retail" else "demo_electricity")
     if raw_key in ("demo_retail", "demo_electricity") or raw_key in DEMO_FEATURE_DIRS:
+        expected_demo_domain = (
+            "retail"
+            if raw_key in ("demo_retail", DEMO_FEATURE_DIRS["demo_retail"])
+            else "electricity"
+            if raw_key in ("demo_electricity", DEMO_FEATURE_DIRS["demo_electricity"])
+            else None
+        )
+        if expected_demo_domain and domain != expected_demo_domain:
+            raise MLError(
+                f"Dataset '{raw_key}' belongs to the '{expected_demo_domain}' domain and cannot be used with domain '{domain}'.",
+                code=400,
+            )
         resolved_dir = validate_features_directory(raw_key)
         train_p = resolved_dir / "train.parquet"
         train_df = pd.read_parquet(train_p) if train_p.exists() else pd.DataFrame()
@@ -1011,6 +1023,12 @@ def resolve_dynamic_features_and_context(payload: dict[str, Any]) -> tuple[Path,
             raise DatasetError(f"Dataset '{lookup_key}' not found", 404)
         ds_obj = owned_dataset(lookup_key, user_id=request_user_id if not is_demo else None)
         if isinstance(ds_obj, dict):
+            demo_domain = str(ds_obj.get("domain") or "").strip().lower()
+            if demo_domain and demo_domain != domain:
+                raise MLError(
+                    f"Dataset '{lookup_key}' belongs to the '{demo_domain}' domain and cannot be used with domain '{domain}'.",
+                    code=400,
+                )
             resolved_dir = validate_features_directory(f"demo_{domain}")
             train_df = pd.read_parquet(resolved_dir / "train.parquet") if (resolved_dir / "train.parquet").exists() else pd.DataFrame()
 
@@ -2015,6 +2033,27 @@ def compare_service(payload: dict[str, Any]) -> dict[str, Any]:
         raise MLError(f"Invalid or missing domain '{domain}'. Supported: {list(DOMAIN_TARGET_MAP.keys())}")
 
     features_dir, dataset_ctx = resolve_dynamic_features_and_context(payload)
+    expected_target = DOMAIN_TARGET_MAP[domain]
+    import pyarrow.parquet as pq
+    for split_name in ("train", "validation", "test"):
+        split_path = features_dir / f"{split_name}.parquet"
+        try:
+            split_cols = pq.read_schema(split_path).names
+        except Exception:
+            import pandas as pd
+            split_cols = list(pd.read_parquet(split_path).columns)
+        if expected_target not in split_cols:
+            raise MLError(
+                f"Target column '{expected_target}' missing from {split_name} split for domain '{domain}' "
+                f"(dataset='{dataset_ctx.get('dataset_id') or features_dir.name}', available columns: {split_cols[:10]}).",
+                code=400,
+            )
+        if "timestamp" not in split_cols:
+            raise MLError(
+                f"Timestamp column 'timestamp' missing from {split_name} split for domain '{domain}'.",
+                code=400,
+            )
+
     selection_metric = payload.get("selection_metric", "rmse")
     if not isinstance(selection_metric, str):
         raise MLError(

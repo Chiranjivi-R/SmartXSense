@@ -60,7 +60,14 @@ class TabularFeatureTransformer:
 
         self.feature_names = candidates
         self.categorical_columns = [
-            col for col in candidates if train_df[col].dtype == "object" or train_df[col].dtype.name == "category"
+            col
+            for col in candidates
+            if not pd.api.types.is_numeric_dtype(train_df[col])
+            and (
+                train_df[col].dtype == "object"
+                or train_df[col].dtype.name == "category"
+                or pd.api.types.is_string_dtype(train_df[col])
+            )
         ]
         self.numeric_columns = [col for col in candidates if col not in self.categorical_columns]
 
