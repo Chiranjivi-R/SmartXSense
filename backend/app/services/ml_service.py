@@ -197,7 +197,17 @@ def _attach_history(
                 total_obs = tr_obs + val_obs + test_obs
                 dom = str(result.get("domain") or "retail").lower().strip()
                 tgt = result.get("target")
-                prof = profile_dataset(train_df, domain=dom, requested_target=tgt)
+                canonical_tgt = DOMAIN_TARGET_MAP.get(dom, tgt)
+                if "timestamp" in train_df.columns and (tgt in train_df.columns or canonical_tgt in train_df.columns):
+                    # Already-engineered feature artifact: avoid redundant schema discovery & LLM calls.
+                    prof = {
+                        "column_count": len(train_df.columns),
+                        "time_column": "timestamp",
+                        "canonical_target": canonical_tgt or tgt,
+                        "temporal_frequency": result.get("frequency") or _resolve_features_frequency(features_dir, dom),
+                    }
+                else:
+                    prof = profile_dataset(train_df, domain=dom, requested_target=tgt)
 
                 ds_ctx = result.get("dataset_context") or {}
                 clean_sum = ds_ctx.get("cleaning_summary") or {}
@@ -267,11 +277,111 @@ def _attach_history(
     return result
 
 
+def _reconcile_cached_forecast_explanation(
+    forecast_data: dict[str, Any],
+    *,
+    explanation_data: dict[str, Any] | None = None,
+    domain: str,
+    dataset_id: str,
+    content_hash: str | None = None,
+) -> dict[str, Any]:
+    """Reconcile stale cached llm_explanation metrics/text in-memory using actual test_metrics."""
+    if not isinstance(forecast_data, dict):
+        return forecast_data
+    actual_metrics = forecast_data.get("test_metrics") or forecast_data.get("metrics") or {}
+    llm_exp = forecast_data.get("llm_explanation")
+    if isinstance(llm_exp, dict) and actual_metrics:
+        ss = llm_exp.get("structured_summary") if isinstance(llm_exp.get("structured_summary"), dict) else {}
+        ps = ss.get("performance_summary") if isinstance(ss.get("performance_summary"), dict) else {}
+        raw_exp_text = str(llm_exp.get("explanation") or "")
+        normalized_exp_text = raw_exp_text.lower().replace("\u2011", "-").replace("\u2013", "-")
+        stale_text = any(
+            phrase in normalized_exp_text
+            for phrase in (
+                "quantitative error metrics are unavailable",
+                "no quantitative test-set metrics are available",
+                "no quantitative error metrics are available",
+                "metrics are unavailable",
+            )
+        )
+        stale_metrics = any(
+            actual_metrics.get(k) is not None and ps.get(k) is None
+            for k in ("rmse", "mae", "mape", "r2")
+        )
+        imp_val = forecast_data.get("improvement_pct")
+        stale_imp = imp_val is not None and ps.get("baseline_improvement_pct") is None
+        if stale_text or stale_metrics or stale_imp:
+            from .llm_service import build_structured_summary, generate_deterministic_explanation
+            bm = forecast_data.get("baseline_metrics") or {}
+            sf_list = forecast_data.get("shap_features") or []
+            if not sf_list and isinstance(explanation_data, dict) and explanation_data.get("explanation_status") == "success":
+                sf_list = explanation_data.get("features") or []
+            reconcile_ctx = {
+                "dataset_id": llm_exp.get("dataset_id") or dataset_id,
+                "dataset_hash": llm_exp.get("dataset_hash") or content_hash or f"demo_{domain}_hash",
+                "dataset_name": (forecast_data.get("dataset_context") or {}).get("dataset_name") or dataset_id,
+                "domain": domain,
+                "target": forecast_data.get("target") or DOMAIN_TARGET_MAP.get(domain, "target"),
+                "selected_model": forecast_data.get("model") or "model",
+                "model_selection_reason": forecast_data.get("selection_reason") or ss.get("selection_reason") or "Evaluated model",
+                "forecast_trend": "stable",
+                "metrics": actual_metrics,
+                "baseline_metrics": {
+                    "naive_rmse": bm.get("rmse"),
+                    "model_improvement_pct": imp_val,
+                },
+                "data_quality": {
+                    "duplicate_rows_removed": 0,
+                    "duplicate_timestamps_handled": False,
+                    "duplicate_timestamps_count": 0,
+                    "missing_values_handled": 0,
+                    "excluded_features": ["customer_id", "email", "phone", "order_id", "name", "customer_name", "date_of_birth"],
+                },
+                "shap_features": sf_list,
+                "target_scale_warning": bool(
+                    isinstance(actual_metrics.get("mape"), (int, float))
+                    and (actual_metrics["mape"] > 0.5 or actual_metrics["mape"] > 50)
+                ),
+            }
+            preds = forecast_data.get("predictions") or []
+            if len(preds) > 1:
+                pvals = [float(p.get("predicted", 0)) for p in preds if p.get("predicted") is not None]
+                if pvals:
+                    diff_pct = (pvals[-1] - pvals[0]) / (abs(pvals[0]) + 1e-6)
+                    if diff_pct > 0.05:
+                        reconcile_ctx["forecast_trend"] = "increasing"
+                    elif diff_pct < -0.05:
+                        reconcile_ctx["forecast_trend"] = "decreasing"
+                    elif (max(pvals) - min(pvals)) / (abs(min(pvals)) + 1e-6) > 0.25:
+                        reconcile_ctx["forecast_trend"] = "highly_variable"
+
+            updated_llm = {
+                **llm_exp,
+                "structured_summary": build_structured_summary(reconcile_ctx),
+            }
+            if stale_text:
+                updated_llm["explanation"] = generate_deterministic_explanation(reconcile_ctx)
+                updated_llm["provider"] = "deterministic"
+                updated_llm["fallback_used"] = False
+            forecast_data["llm_explanation"] = updated_llm
+
+    if "shap_status" not in forecast_data:
+        if isinstance(explanation_data, dict) and explanation_data.get("explanation_status") == "success" and explanation_data.get("features"):
+            forecast_data["shap_status"] = "shap"
+        elif isinstance(forecast_data.get("shap_features"), list) and forecast_data["shap_features"]:
+            forecast_data["shap_status"] = "shap"
+        else:
+            forecast_data["shap_status"] = "unavailable"
+    return forecast_data
+
+
 def _attach_llm_explanation(
     res: dict[str, Any],
     payload: dict[str, Any],
     dataset_ctx: dict[str, Any],
     selection_reason: str = "User selected model",
+    *,
+    allow_external_llm: bool = True,
 ) -> dict[str, Any]:
     """Build context and call LLM service to append natural language explanation."""
     t_llm_start = time.perf_counter()
@@ -280,20 +390,15 @@ def _attach_llm_explanation(
 
         domain = payload.get("domain", "retail").lower().strip()
         model_name = res.get("model") or payload.get("model") or "random_forest"
-        metrics = res.get("metrics") or {}
+        metrics = res.get("test_metrics") or res.get("metrics") or {}
         baseline_metrics = res.get("baseline_metrics") or {}
 
         t_shap_start = time.perf_counter()
         shap_features = []
+        shap_status = "unavailable"
         if model_name in ("random_forest", "xgboost", "trend_xgboost", "hybrid"):
-            feat_imp = res.get("feature_importances") or {}
-            if domain == "electricity" and isinstance(feat_imp, dict) and feat_imp:
-                shap_features = [{"feature": k, "importance": round(float(v), 4)} for k, v in feat_imp.items()]
-            elif domain == "electricity" and isinstance(feat_imp, list) and feat_imp:
-                shap_features = feat_imp
-
             rows_hint = int(dataset_ctx.get("rows_used") or 0)
-            if not shap_features and (domain != "electricity" or rows_hint <= 15000):
+            if allow_external_llm and (domain != "electricity" or rows_hint <= 15000):
                 try:
                     exp_res = explain_service({
                         "domain": domain,
@@ -305,8 +410,14 @@ def _attach_llm_explanation(
                         "geo_filters": payload.get("geo_filters"),
                         "explanation_type": "global",
                     })
-                    if isinstance(exp_res, dict) and "features" in exp_res:
+                    if (
+                        isinstance(exp_res, dict)
+                        and exp_res.get("explanation_status") == "success"
+                        and isinstance(exp_res.get("features"), list)
+                        and exp_res["features"]
+                    ):
                         shap_features = exp_res["features"]
+                        shap_status = "shap"
                 except Exception:
                     pass
         shap_time_ms = round((time.perf_counter() - t_shap_start) * 1000, 2)
@@ -360,8 +471,16 @@ def _attach_llm_explanation(
             "forecast_trend": forecast_trend,
             "metrics": metrics,
             "baseline_metrics": {
-                "naive_rmse": baseline_metrics.get("rmse") or res.get("naive_baseline_rmse"),
-                "model_improvement_pct": res.get("improvement_over_baseline_pct") or baseline_metrics.get("model_improvement"),
+                "naive_rmse": baseline_metrics.get("rmse") if baseline_metrics.get("rmse") is not None else res.get("naive_baseline_rmse"),
+                "model_improvement_pct": (
+                    res.get("improvement_pct")
+                    if res.get("improvement_pct") is not None
+                    else (
+                        res.get("improvement_over_baseline_pct")
+                        if res.get("improvement_over_baseline_pct") is not None
+                        else baseline_metrics.get("model_improvement")
+                    )
+                ),
             },
             "data_quality": data_quality,
             "final_model_features": res.get("feature_names") or res.get("features") or [],
@@ -369,8 +488,22 @@ def _attach_llm_explanation(
             "target_scale_warning": scale_warn,
         }
 
-        res["llm_explanation"] = generate_explanation(context)
+        if allow_external_llm:
+            res["llm_explanation"] = generate_explanation(context)
+        else:
+            from .llm_service import build_structured_summary, generate_deterministic_explanation
+            res["llm_explanation"] = {
+                "provider": "deterministic",
+                "model": None,
+                "fallback_used": False,
+                "explanation": generate_deterministic_explanation(context),
+                "status": "success",
+                "structured_summary": build_structured_summary(context),
+                "dataset_id": context.get("dataset_id", "default_dataset"),
+                "dataset_hash": context.get("dataset_hash", "default_hash"),
+            }
         res["shap_features"] = shap_features
+        res["shap_status"] = shap_status
         res["selection_reason"] = selection_reason
         llm_time_ms = round((time.perf_counter() - t_llm_start) * 1000, 2)
         res["pipeline_diagnostics"] = {
@@ -1204,9 +1337,22 @@ def forecast_service(payload: dict[str, Any]) -> dict[str, Any]:
             test_obs = 0
             total_records = train_obs
 
+        prof_dict = applicability_report.get("dataset_profile", {}) or {}
+        reason_code = app.get("reason_code", "INELIGIBLE")
+        min_required = None
+        seasonal_period = None
+        if model_name == "arima" and reason_code == "INSUFFICIENT_HISTORY":
+            min_required = 30
+        elif model_name == "sarima" and reason_code == "INSUFFICIENT_SEASONAL_HISTORY":
+            seasonal_period = 24 if prof_dict.get("detected_frequency") == "h" else 7
+            min_required = max(35, 2 * seasonal_period)
+        elif model_name == "sarima" and reason_code == "INSUFFICIENT_HISTORY":
+            min_required = 30
+
         single_model_na_data = {
             "status": "N/A",
-            "reason_code": app.get("reason_code", "INELIGIBLE"),
+            "reason_code": reason_code,
+            "reason": app.get("reason"),
             "model": model_name,
             "total_records": int(total_records),
             "training_observations": int(train_obs),
@@ -1214,8 +1360,12 @@ def forecast_service(payload: dict[str, Any]) -> dict[str, Any]:
             "validation_observations": int(val_obs),
             "test_observations": int(test_obs),
         }
+        if min_required is not None:
+            single_model_na_data["minimum_required"] = int(min_required)
+        if seasonal_period is not None:
+            single_model_na_data["seasonal_period"] = int(seasonal_period)
         raise MLError(
-            f"Model '{model_name}' is not applicable to this dataset: [{app['reason_code']}] {app['reason']}",
+            f"Model '{model_name}' is not applicable to this dataset: [{reason_code}] {app['reason']}",
             code=400,
             data=single_model_na_data,
         )
@@ -1308,7 +1458,12 @@ def forecast_service(payload: dict[str, Any]) -> dict[str, Any]:
                 expected_forecast_type="test",
             )
             if cached_envelope is not None and "forecast" in cached_envelope:
-                cached_res = dict(cached_envelope["forecast"])
+                cached_res = _reconcile_cached_forecast_explanation(
+                    dict(cached_envelope["forecast"]),
+                    domain=domain,
+                    dataset_id=target_ds_id,
+                    content_hash=dataset_ctx.get("dataset_hash"),
+                )
                 cached_res["execution"] = {
                     "artifact_reused": True,
                     "training_performed": False,
@@ -1533,7 +1688,11 @@ def _obtain_fitted_model_for_inference(
         from ml_engine.models.hybrid import DEFAULT_HYBRID_COMPONENTS, HybridForecaster, HybridModelError, generate_hybrid_candidates
         from ml_engine.models.applicability import assess_model_applicability
 
-        applicability_report = assess_model_applicability(features_dir, domain=domain)
+        applicability_report = assess_model_applicability(
+            features_dir,
+            domain=domain,
+            target_column=DOMAIN_TARGET_MAP[domain],
+        )
         eligible_set = set(applicability_report["eligible_models"])
 
         if components is not None:
@@ -1567,6 +1726,15 @@ def _obtain_fitted_model_for_inference(
         component_test_metrics: dict[str, dict[str, float]] = {}
         component_models: dict[str, Any] = {}
         comp_used_artifact: dict[str, bool] = {}
+        comp_cached_val_metrics: dict[str, dict[str, float]] = {}
+        comp_cached_test_metrics: dict[str, dict[str, float]] = {}
+        comp_loaded_map: dict[str, Any] = {}
+
+        # Fast path eligibility: single fixed component pair (explicit components or exactly 2 compatible models)
+        # can derive inverse-RMSE/MAE/equal weights strictly from cached validation_metrics without re-predicting.
+        import math as _math
+        single_pair_fast_path = (components is not None) or (len(pool_components) == 2)
+        all_cached_valid_val = single_pair_fast_path
 
         for comp in pool_components:
             comp_config = expected_configuration_for_request(
@@ -1598,6 +1766,79 @@ def _obtain_fitted_model_for_inference(
                     )
                 except Exception:
                     comp_loaded = None
+
+            if comp_loaded is not None:
+                comp_loaded_map[comp] = comp_loaded
+                component_models[comp] = comp_loaded["model"]
+                comp_used_artifact[comp] = True
+                meta = comp_loaded.get("metadata") or {}
+                vm = meta.get("validation_metrics")
+                tm = meta.get("test_metrics")
+                metric_key = "mae" if hybrid_weighting == "inverse_mae" else "rmse"
+                if isinstance(vm, dict):
+                    comp_cached_val_metrics[comp] = vm
+                    if isinstance(tm, dict):
+                        comp_cached_test_metrics[comp] = tm
+                    if hybrid_weighting != "equal":
+                        mval = vm.get(metric_key)
+                        if not isinstance(mval, (int, float)) or isinstance(mval, bool) or not _math.isfinite(float(mval)) or float(mval) < 0:
+                            all_cached_valid_val = False
+                else:
+                    all_cached_valid_val = False
+            else:
+                all_cached_valid_val = False
+
+        if all_cached_valid_val and len(comp_loaded_map) == len(pool_components):
+            # Reuse cached validation_metrics strictly (never test_metrics) for Hybrid weights;
+            # eliminates redundant predict_with_fitted_model() calls over val_df and test_df.
+            epsilon = float(getattr(hybrid_forecaster, "epsilon", 1e-8))
+            if hybrid_weighting == "equal":
+                weights = {comp: round(1.0 / len(pool_components), 6) for comp in pool_components}
+            else:
+                metric_key = "mae" if hybrid_weighting == "inverse_mae" else "rmse"
+                raw_scores = {
+                    comp: 1.0 / (float(comp_cached_val_metrics[comp][metric_key]) + epsilon)
+                    for comp in pool_components
+                }
+                score_sum = sum(raw_scores.values())
+                if score_sum <= 0 or not _math.isfinite(score_sum):
+                    weights = {comp: round(1.0 / len(pool_components), 6) for comp in pool_components}
+                else:
+                    weights = {comp: raw_scores[comp] / score_sum for comp in pool_components}
+
+            hybrid_forecaster.components = list(pool_components)
+            hybrid_forecaster.weights = weights
+            hybrid_forecaster.component_models = {m: component_models[m] for m in pool_components}
+            hybrid_forecaster.candidate_evaluations = []
+            hybrid_forecaster.best_hybrid = {
+                "components": list(pool_components),
+                "weights": weights,
+                "weighting_strategy": hybrid_weighting,
+                "weights_source": "cached_validation_metrics",
+            }
+            hybrid_forecaster.best_standalone = None
+            hybrid_forecaster.selection_decision = {
+                "weights_source": "cached_validation_metrics",
+                "components": list(pool_components),
+            }
+            artifact_info = _artifact_response(used=True, source="loaded")
+            return hybrid_forecaster, artifact_info, {}, {}
+
+        # Fallback path: run predictions when any validation metadata is missing/invalid or multiple candidates must be compared.
+        for comp in pool_components:
+            comp_config = expected_configuration_for_request(
+                model_key=comp,
+                domain=domain,
+                order=order,
+                seasonal_order=seasonal_order,
+                training_window=training_window,
+                n_estimators=n_estimators,
+                max_depth=max_depth,
+                learning_rate=learning_rate,
+                residual_ar=residual_ar,
+                features_dir=features_dir,
+            )
+            comp_loaded = comp_loaded_map.get(comp)
 
             if comp_loaded is not None:
                 component_models[comp] = comp_loaded["model"]
@@ -1813,7 +2054,11 @@ def future_forecast_service(payload: dict[str, Any]) -> dict[str, Any]:
         if not is_future_forecast_supported(domain, model_name, horizon=horizon):
             raise MLError(future_support_error(domain, model_name, horizon=horizon), code=400)
         from ml_engine.models.applicability import assess_model_applicability
-        applicability_report = assess_model_applicability(features_dir, domain=domain)
+        applicability_report = assess_model_applicability(
+            features_dir,
+            domain=domain,
+            target_column=DOMAIN_TARGET_MAP[domain],
+        )
         app = applicability_report["models"].get(model_name)
         if app and not app["eligible"]:
             raise MLError(
@@ -1872,6 +2117,8 @@ def future_forecast_service(payload: dict[str, Any]) -> dict[str, Any]:
 
     if not force_retrain:
         try:
+            from ml_engine.models.future_forecasting import resolve_runtime_frequency
+            resolved_freq = resolve_runtime_frequency(domain, features_dir=features_dir)
             future_cache_key = compute_forecast_cache_key(
                 domain=domain,
                 dataset_id=target_ds_id,
@@ -1886,6 +2133,7 @@ def future_forecast_service(payload: dict[str, Any]) -> dict[str, Any]:
                 user_id=verified_user_id,
                 forecast_type="future",
                 horizon=horizon,
+                frequency=resolved_freq,
                 dataset_content_hash=dataset_ctx.get("dataset_hash"),
             )
             cached_future = try_load_forecast_cache(
@@ -1975,7 +2223,13 @@ def future_forecast_service(payload: dict[str, Any]) -> dict[str, Any]:
             result["validation_benchmark"] = _resolved_future_bench
         else:
             result.pop("validation_benchmark", None)
-        result = _attach_llm_explanation(result, payload, dataset_ctx, "Future Horizon Projection")
+        result = _attach_llm_explanation(
+            result,
+            payload,
+            dataset_ctx,
+            "Future Horizon Projection",
+            allow_external_llm=bool(payload.get("include_llm_explanation", False)),
+        )
         result = _attach_history(
             result,
             forecast_type="future",
@@ -2497,6 +2751,19 @@ def _filter_explanation_pii(explanation: dict[str, Any]) -> int:
     return removed_count
 
 
+_EXPLAIN_CACHE_LOCK = threading.Lock()
+_EXPLAIN_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+_MAX_EXPLAIN_CACHE = 32
+
+
+def clear_explain_cache() -> int:
+    """Clear the in-memory XAI explanation cache."""
+    with _EXPLAIN_CACHE_LOCK:
+        count = len(_EXPLAIN_CACHE)
+        _EXPLAIN_CACHE.clear()
+        return count
+
+
 def explain_service(payload: dict[str, Any]) -> dict[str, Any]:
 
     """Generate SHAP or LIME explanations for tree-based forecasting models."""
@@ -2562,6 +2829,27 @@ def explain_service(payload: dict[str, Any]) -> dict[str, Any]:
                 target_column = candidate
                 break
 
+    # In-memory LRU cache keyed strictly by user, dataset identity, model, target, location, method, scope & sample.
+    _exp_user = str(dataset_ctx.get("user_id") or payload.get("user_id") or "_public_")
+    _exp_cache_key = (
+        _exp_user,
+        domain,
+        str(dataset_ctx.get("dataset_id") or payload.get("dataset_id") or ""),
+        str(features_dir),
+        str(dataset_ctx.get("fingerprint") or ""),
+        model_name,
+        str(target_column),
+        str(dataset_ctx.get("location") or payload.get("location") or ""),
+        explanation_type,
+        method,
+        sample_index if explanation_type == "local" else -1,
+    )
+    with _EXPLAIN_CACHE_LOCK:
+        _cached_exp = _EXPLAIN_CACHE.get(_exp_cache_key)
+        if _cached_exp is not None:
+            _EXPLAIN_CACHE.move_to_end(_exp_cache_key)
+            return dict(_cached_exp)
+
     if explanation_type == "local" and not val_df.empty and target_column in val_df.columns:
         _actual_raw = val_df.iloc[sample_index][target_column]
         if pd.notna(_actual_raw):
@@ -2577,7 +2865,11 @@ def explain_service(payload: dict[str, Any]) -> dict[str, Any]:
             from ml_engine.models.random_forest import RETAIL_MACRO_EXCLUSIONS
             from ml_engine.evaluation.metrics import evaluate_forecast
 
-            applicability_report = assess_model_applicability(features_dir, domain=domain)
+            applicability_report = assess_model_applicability(
+            features_dir,
+            domain=domain,
+            target_column=DOMAIN_TARGET_MAP[domain],
+        )
             eligible_set = set(applicability_report.get("eligible_models", []))
 
             raw_comps = payload.get("components") or DEFAULT_HYBRID_COMPONENTS.get(domain, ["random_forest", "xgboost"])
@@ -2725,6 +3017,12 @@ def explain_service(payload: dict[str, Any]) -> dict[str, Any]:
             removed_pii = _filter_explanation_pii(explanation)
             explanation["shap_features_count"] = len(explanation.get("features", []))
             explanation["forbidden_features_count"] = removed_pii
+            if explanation.get("explanation_status") == "success":
+                with _EXPLAIN_CACHE_LOCK:
+                    _EXPLAIN_CACHE[_exp_cache_key] = dict(explanation)
+                    _EXPLAIN_CACHE.move_to_end(_exp_cache_key)
+                    if len(_EXPLAIN_CACHE) > _MAX_EXPLAIN_CACHE:
+                        _EXPLAIN_CACHE.popitem(last=False)
             return explanation
 
         elif model_name in ("random_forest", "xgboost", "trend_xgboost", "lstm", "cnn_lstm"):
@@ -2780,6 +3078,13 @@ def explain_service(payload: dict[str, Any]) -> dict[str, Any]:
                 )
             except Exception as _exp_cache_exc:
                 logger.debug("Failed to update forecast cache explanation: %s", _exp_cache_exc)
+
+        if explanation.get("explanation_status") == "success":
+            with _EXPLAIN_CACHE_LOCK:
+                _EXPLAIN_CACHE[_exp_cache_key] = dict(explanation)
+                _EXPLAIN_CACHE.move_to_end(_exp_cache_key)
+                if len(_EXPLAIN_CACHE) > _MAX_EXPLAIN_CACHE:
+                    _EXPLAIN_CACHE.popitem(last=False)
 
         return explanation
 
@@ -3043,6 +3348,56 @@ def get_latest_forecast_service(
 
     forecast_data = dict(cached.get("forecast") or {})
     explanation_data = cached.get("explanation")
+    if isinstance(explanation_data, dict):
+        # Sanitize legacy uniform placeholder fallback explanations (never display as genuine SHAP)
+        exp_feats = explanation_data.get("features") or []
+        is_uniform_placeholder = (
+            explanation_data.get("explanation_status") == "computed"
+            and len(exp_feats) >= 2
+            and len({round(float(f.get("importance", 0.0)), 6) for f in exp_feats if isinstance(f, dict)}) == 1
+        )
+        if is_uniform_placeholder or explanation_data.get("explanation_status") == "unavailable":
+            explanation_data = {
+                **explanation_data,
+                "status": "unavailable",
+                "explanation_status": "unavailable",
+                "feature_importance": {},
+                "global_feature_importance": {},
+                "local_attributions": {},
+                "shap_contributions": {},
+                "features": [],
+                "natural_language_explanation": f"SHAP explanation unavailable for model '{explanation_data.get('model') or cached.get('model') or 'model'}'.",
+            }
+        else:
+            exp_type = str(explanation_data.get("explanation_type") or "global").lower()
+            raw_nl = str(explanation_data.get("natural_language_explanation") or "")
+            if exp_type == "global" and any(
+                phrase in raw_nl.lower()
+                for phrase in ("positive contribution", "negative contribution", "plays an important predictive role")
+            ):
+                from ml_engine.explainability.forecast_explainer import generate_natural_language_explanation
+                feats = explanation_data.get("features") or []
+                if not feats and isinstance(explanation_data.get("feature_importance"), dict):
+                    feats = [
+                        {"feature": k, "importance": v}
+                        for k, v in sorted(explanation_data["feature_importance"].items(), key=lambda x: abs(float(x[1])), reverse=True)
+                    ]
+                explanation_data = {
+                    **explanation_data,
+                    "natural_language_explanation": generate_natural_language_explanation(
+                        feats,
+                        explanation_data.get("model") or cached.get("model") or "model",
+                        is_local=False,
+                    ),
+                }
+
+    forecast_data = _reconcile_cached_forecast_explanation(
+        forecast_data,
+        explanation_data=explanation_data if isinstance(explanation_data, dict) else None,
+        domain=ds_domain,
+        dataset_id=dataset_clean,
+        content_hash=ds_content_hash,
+    )
     existing_vb = forecast_data.get("validation_benchmark")
     if not isinstance(existing_vb, dict) or len(existing_vb.get("ranking") or []) < 2:
         lookup_fid = cached.get("features_id")

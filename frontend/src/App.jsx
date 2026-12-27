@@ -10,7 +10,6 @@ import {
   Cpu,
   FileText,
   Settings,
-  Search,
   Bell,
   LogOut,
   ChevronLeft,
@@ -165,8 +164,8 @@ const Sidebar = ({ active, setActive, collapsed, setCollapsed }) => (
 );
 
 // ─── Top Bar ──────────────────────────────────────────────────────────────────
-const TopBar = ({ page, showNotifs, setShowNotifs, user }) => {
-  const [search, setSearch] = useState("");
+const TopBar = ({ page, showNotifs, setShowNotifs, user, forecastingDomain, setForecastingDomain }) => {
+  const activeDomain = forecastingDomain === "electricity" ? "electricity" : "retail";
   return (
     <div style={{
       height: 56,
@@ -178,27 +177,65 @@ const TopBar = ({ page, showNotifs, setShowNotifs, user }) => {
       gap: 14,
       fontFamily: THEME.font.sans,
     }}>
-      <div style={{ flex: 1, position: "relative", maxWidth: 360 }}>
-        <Search size={14} style={{ position: "absolute", left: 12, top: "50%", transform: "translateY(-50%)", color: THEME.text.muted }} />
-        <input
-          value={search}
-          onChange={e => setSearch(e.target.value)}
-          placeholder="Search forecasts, models, regions..."
+      <div style={{ flex: 1, display: "flex", alignItems: "center", gap: 10, minWidth: 0, overflowX: "auto" }}>
+        <span style={{
+          fontSize: 11,
+          fontWeight: 600,
+          color: THEME.text.muted,
+          textTransform: "uppercase",
+          letterSpacing: "0.04em",
+          whiteSpace: "nowrap",
+        }}>
+          Active Domain
+        </span>
+        <div
+          role="group"
+          aria-label="Active Forecasting Domain"
           style={{
-            width: "100%",
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 3,
             background: THEME.bg.surfaceSubtle,
-            border: `1px solid ${THEME.bg.border}`,
+            padding: 3,
             borderRadius: THEME.radius.md,
-            padding: "7px 12px 7px 34px",
-            color: THEME.text.primary,
-            fontSize: 13,
-            outline: "none",
-            fontFamily: THEME.font.sans,
-            transition: THEME.transition,
+            border: `1px solid ${THEME.bg.borderSubtle}`,
+            flexShrink: 0,
           }}
-          onFocus={e => e.target.style.borderColor = THEME.bg.borderFocus}
-          onBlur={e => e.target.style.borderColor = THEME.bg.border}
-        />
+        >
+          {[
+            { id: "retail", label: "Retail Demand" },
+            { id: "electricity", label: "Electricity Load" },
+          ].map((opt) => {
+            const isSelected = activeDomain === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                aria-pressed={isSelected}
+                onClick={() => {
+                  if (opt.id !== activeDomain && typeof setForecastingDomain === "function") {
+                    setForecastingDomain(opt.id);
+                  }
+                }}
+                style={{
+                  background: isSelected ? THEME.accent.primarySubtle : "transparent",
+                  border: `1px solid ${isSelected ? THEME.accent.primaryBorder : "transparent"}`,
+                  color: isSelected ? THEME.accent.primaryLight : THEME.text.secondary,
+                  borderRadius: THEME.radius.sm,
+                  padding: "4px 10px",
+                  fontSize: 12,
+                  fontWeight: isSelected ? 600 : 500,
+                  cursor: "pointer",
+                  whiteSpace: "nowrap",
+                  transition: THEME.transition,
+                  fontFamily: THEME.font.sans,
+                }}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -417,7 +454,7 @@ const HomePage = ({ setActive }) => {
     { icon: TrendingUp, title: "End-to-End Workflow", desc: "Upload datasets, evaluate on held-out test splits, and project future horizons." },
     { icon: CloudSun, title: "Weather Integration", desc: "Exogenous covariates including temperature, rainfall, and humidity profiles." },
     { icon: BarChart2, title: "Model Comparison", desc: "Side-by-side benchmark tables, residual plots, and validation rankings." },
-    { icon: ShieldCheck, title: "Confidence Intervals", desc: "Probabilistic uncertainty bounds at 80% and 95% intervals." },
+    { icon: ShieldCheck, title: "Confidence & Feature Agreement", desc: "Compare SHAP and LIME feature contributions to understand prediction influence and agreement." },
   ];
 
   return (
@@ -431,7 +468,7 @@ const HomePage = ({ setActive }) => {
           Predict demand with precision.<br />Understand why it happens.
         </h1>
         <p style={{ fontSize: 16, color: THEME.text.secondary, maxWidth: 640, margin: "0 auto 32px", lineHeight: 1.6 }}>
-          A unified time-series platform for Retail inventory and Electricity grid systems. Evaluates statistical baselines and deep neural models with transparent feature attribution.
+          A unified time-series platform for Retail inventory and Electricity systems. Evaluates statistical baselines and deep neural models with transparent feature attribution.
         </p>
         <div style={{ display: "flex", gap: 12, justifyContent: "center", flexWrap: "wrap" }}>
           <button
@@ -740,7 +777,13 @@ export default function App() {
 
   const pageComponents = {
     home: <HomePage setActive={handleNavigate} />,
-    dashboard: <OverviewDashboard onNavigate={handleNavigate} />,
+    dashboard: (
+      <OverviewDashboard
+        onNavigate={handleNavigate}
+        selectedDomain={forecastingDomain}
+        onDomainChange={setForecastingDomain}
+      />
+    ),
     forecasting: (
       <ForecastDashboard
         initialDomain={forecastingDomain}
@@ -826,7 +869,14 @@ export default function App() {
       <div style={{ marginLeft: sideW, transition: "margin-left 0.3s ease", minHeight: "100vh" }}>
         {/* TopBar always visible except home hero */}
         <div style={{ position: "sticky", top: 0, zIndex: 50 }}>
-          <TopBar page={active} showNotifs={showNotifs} setShowNotifs={setShowNotifs} user={user} />
+          <TopBar
+            page={active}
+            showNotifs={showNotifs}
+            setShowNotifs={setShowNotifs}
+            user={user}
+            forecastingDomain={forecastingDomain}
+            setForecastingDomain={setForecastingDomain}
+          />
         </div>
 
         {/* Notification Panel */}

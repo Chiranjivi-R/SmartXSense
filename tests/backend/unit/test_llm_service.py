@@ -481,3 +481,81 @@ def test_ollama_timeout_falls_back_to_deterministic_without_breaking_geo():
         llm_service._LLM_SCHEMA_CACHE.clear()
 
 
+def test_ollama_default_timeout_is_40_seconds(monkeypatch):
+    """Verify Config and call_ollama_api default OLLAMA_TIMEOUT_SECONDS to 40."""
+    import importlib
+    from backend.app import config as app_config
+    from backend.app.services import llm_service
+
+    monkeypatch.delenv("OLLAMA_TIMEOUT_SECONDS", raising=False)
+    importlib.reload(app_config)
+    assert app_config.Config.OLLAMA_TIMEOUT_SECONDS == 40
+
+    with patch("backend.app.services.llm_service._get_config_var", return_value=None), \
+         patch("requests.post") as mock_post:
+        mock_post.return_value.status_code = 200
+        mock_post.return_value.json.return_value = {"message": {"content": "ok"}}
+        out = llm_service.call_ollama_api("http://localhost:11434", "qwen3:8b", "sys", "user", disable_think=True)
+        assert out == "ok"
+        assert mock_post.call_args.kwargs["timeout"] == 40
+
+
+def test_groq_429_respects_retry_after_and_skips_during_cooldown():
+    """Verify Groq HTTP 429 honors Retry-After header and skips repeated calls while cooling down."""
+    import time
+    from backend.app.services import llm_service
+
+    llm_service._GROQ_COOLDOWN_UNTIL = 0.0
+    try:
+        resp_429 = MagicMock(status_code=429, text="rate_limit_exceeded", headers={"retry-after": "864"})
+        with patch("requests.post", return_value=resp_429) as mock_post:
+            t_before = time.monotonic()
+            out1 = llm_service.call_groq_api("gsk_mock", "openai/gpt-oss-120b", "sys", "user")
+            assert out1 is None
+            assert mock_post.call_count == 1
+            remaining = llm_service._GROQ_COOLDOWN_UNTIL - t_before
+            assert 860.0 <= remaining <= 875.0
+
+            # Second call during cooldown must not hit the network
+            out2 = llm_service.call_groq_api("gsk_mock", "openai/gpt-oss-120b", "sys", "user")
+            assert out2 is None
+            assert mock_post.call_count == 1
+    finally:
+        llm_service._GROQ_COOLDOWN_UNTIL = 0.0
+
+
+def test_xai_narrative_uses_40s_ollama_timeout_and_falls_back_to_deterministic():
+    """Verify XAI narrative passes 40s timeout to Ollama and falls back to deterministic on timeout."""
+    from backend.app.services import llm_service
+
+    llm_service._GROQ_COOLDOWN_UNTIL = 0.0
+    ctx = {
+        "domain": "electricity",
+        "selected_model": "random_forest",
+        "target": "demand_mw",
+        "method": "shap",
+        "explanation_type": "global",
+        "view_mode": "individual",
+        "shap_features": [
+            {"feature": "lag_24", "importance": 12.5, "share_pct": 50.0},
+            {"feature": "lag_168", "importance": 8.0, "share_pct": 32.0},
+        ],
+    }
+    try:
+        with patch("backend.app.services.llm_service._get_config_var") as mock_cfg, \
+             patch("backend.app.services.llm_service.call_groq_api", return_value=None), \
+             patch("backend.app.services.llm_service.check_ollama_model_available", return_value=True), \
+             patch("requests.post", side_effect=TimeoutError("Read timed out")) as mock_post:
+            mock_cfg.side_effect = lambda key, default=None: "gsk_mock" if key == "GROQ_API_KEY" else default
+            res = llm_service.generate_xai_narrative(ctx)
+            assert mock_post.call_args.kwargs["timeout"] == 40
+            assert res["provider"] == "deterministic"
+            assert res["status"] == "fallback"
+            assert res["fallback_used"] is True
+            assert "groq_unavailable_or_rate_limited" in res["fallback_reason"]
+            assert "ollama_failed_or_timed_out" in res["fallback_reason"]
+            assert res["explanation"]
+    finally:
+        llm_service._GROQ_COOLDOWN_UNTIL = 0.0
+
+

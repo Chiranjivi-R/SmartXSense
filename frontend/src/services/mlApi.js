@@ -152,28 +152,67 @@ export async function login({ email, password }) {
   return parseJsonResponse(response);
 }
 
-export async function fetchDatasets({ domain, accessToken } = {}) {
-  const params = new URLSearchParams();
-  if (domain) params.set('domain', domain);
-  const token = accessToken || (typeof window !== 'undefined' ? window.localStorage.getItem('smartxsense_access_token') : null);
-  const headers = {};
-  if (token) headers.Authorization = `Bearer ${token}`;
-  const query = params.toString();
-  const url = `${API_BASE_URL}/api/v1/datasets${query ? `?${query}` : ''}`;
+function resolveCurrentToken(accessToken) {
+  if (typeof window !== 'undefined') {
+    const stored = window.localStorage.getItem('smartxsense_access_token');
+    if (stored) return stored;
+  }
+  return accessToken || null;
+}
 
-  let response = await fetch(url, { headers });
+/**
+ * Authenticated fetch wrapper:
+ * - Always prefers the latest stored access token (post-refresh safe).
+ * - On HTTP 401 with an active token, refreshes once via single-flight refreshAccessToken()
+ *   and retries exactly once (never loops).
+ * - Optional AbortController timeout prevents requests from hanging indefinitely.
+ */
+export async function authenticatedFetch(url, options = {}, accessToken = null, { timeoutMs = 0 } = {}) {
+  const send = async (tokenToUse) => {
+    const baseHeaders = { ...(options.headers || {}) };
+    if (tokenToUse) {
+      baseHeaders.Authorization = `Bearer ${tokenToUse}`;
+    }
+    const controller = timeoutMs > 0 ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    try {
+      return await fetch(url, {
+        ...options,
+        headers: baseHeaders,
+        signal: controller ? controller.signal : options.signal,
+      });
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        const secs = Math.round(timeoutMs / 1000);
+        const timeoutErr = new Error(`Request timed out after ${secs}s. Please try again or choose a shorter horizon.`);
+        timeoutErr.isTimeout = true;
+        throw timeoutErr;
+      }
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
+  const token = resolveCurrentToken(accessToken);
+  let response = await send(token);
 
   if (response.status === 401 && token) {
-    // If access token expired or is rejected, attempt automatic token refresh
     const refreshedToken = await refreshAccessToken();
     if (refreshedToken) {
-      headers.Authorization = `Bearer ${refreshedToken}`;
-      response = await fetch(url, { headers });
-    } else if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('smartxsense:session-expired'));
+      response = await send(refreshedToken);
     }
   }
 
+  return response;
+}
+
+export async function fetchDatasets({ domain, accessToken } = {}) {
+  const params = new URLSearchParams();
+  if (domain) params.set('domain', domain);
+  const query = params.toString();
+  const url = `${API_BASE_URL}/api/v1/datasets${query ? `?${query}` : ''}`;
+  const response = await authenticatedFetch(url, {}, accessToken);
   return parseJsonResponse(response);
 }
 
@@ -181,27 +220,29 @@ export async function uploadDataset({ file, domain, accessToken }) {
   const form = new FormData();
   form.append('file', file);
   form.append('domain', domain);
-  const response = await fetch(`${API_BASE_URL}/api/v1/datasets/upload`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${accessToken}` },
-    body: form,
-  });
+  const response = await authenticatedFetch(
+    `${API_BASE_URL}/api/v1/datasets/upload`,
+    { method: 'POST', body: form },
+    accessToken,
+  );
   return parseJsonResponse(response);
 }
 
 export async function getDatasetDetail({ datasetId, accessToken, previewRows = 5 }) {
-  const response = await fetch(
+  const response = await authenticatedFetch(
     `${API_BASE_URL}/api/v1/datasets/${datasetId}?preview_rows=${previewRows}`,
-    { headers: { Authorization: `Bearer ${accessToken}` } },
+    {},
+    accessToken,
   );
   return parseJsonResponse(response);
 }
 
 export async function deleteDataset({ datasetId, accessToken }) {
-  const response = await fetch(`${API_BASE_URL}/api/v1/datasets/${datasetId}`, {
-    method: 'DELETE',
-    headers: { Authorization: `Bearer ${accessToken}` },
-  });
+  const response = await authenticatedFetch(
+    `${API_BASE_URL}/api/v1/datasets/${datasetId}`,
+    { method: 'DELETE' },
+    accessToken,
+  );
   return parseJsonResponse(response);
 }
 
@@ -294,7 +335,7 @@ export async function fetchDatasetGeography({ datasetId, geoFilters, location, a
 }
 
 function getAuthHeaders(accessToken, extraHeaders = {}) {
-  const token = accessToken || (typeof window !== 'undefined' ? window.localStorage.getItem('smartxsense_access_token') : null);
+  const token = resolveCurrentToken(accessToken);
   const headers = { 'Content-Type': 'application/json', ...extraHeaders };
   if (token) {
     headers['Authorization'] = `Bearer ${token}`;
@@ -332,11 +373,11 @@ export async function runForecast({
   if (selectionMethod) {
     body.selection_method = selectionMethod;
   }
-  const response = await fetch(`${API_BASE_URL}/api/v1/forecasting/forecast`, {
-    method: 'POST',
-    headers: getAuthHeaders(accessToken),
-    body: JSON.stringify(body),
-  });
+  const response = await authenticatedFetch(
+    `${API_BASE_URL}/api/v1/forecasting/forecast`,
+    { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) },
+    accessToken,
+  );
   return parseJsonResponse(response);
 }
 
@@ -348,18 +389,10 @@ export async function fetchLatestForecast({ datasetId, model, location, domain, 
   if (domain) params.set('domain', domain);
 
   const qs = params.toString() ? `?${params.toString()}` : '';
-  const token = accessToken || (typeof window !== 'undefined' ? window.localStorage.getItem('smartxsense_access_token') : null);
-  const headers = {};
-  if (token) {
-    headers['Authorization'] = `Bearer ${token}`;
-  }
-
-  const response = await fetch(
+  const response = await authenticatedFetch(
     `${API_BASE_URL}/api/v1/forecasting/datasets/${encodeURIComponent(targetDatasetId)}/latest${qs}`,
-    {
-      method: 'GET',
-      headers,
-    }
+    { method: 'GET' },
+    accessToken,
   );
   return parseJsonResponse(response);
 }
@@ -370,14 +403,10 @@ export async function fetchForecastHistory({ domain, model, limit = 20, accessTo
   if (model) params.set('model', model);
   if (limit != null) params.set('limit', String(limit));
   const query = params.toString();
-  const token = accessToken || (typeof window !== 'undefined' ? window.localStorage.getItem('smartxsense_access_token') : null);
-  const headers = {};
-  if (token) {
-    headers['Authorization'] = `Bearer ${token}`;
-  }
-  const response = await fetch(
+  const response = await authenticatedFetch(
     `${API_BASE_URL}/api/v1/forecasting/history${query ? `?${query}` : ''}`,
-    { headers }
+    {},
+    accessToken,
   );
   return parseJsonResponse(response);
 }
@@ -385,21 +414,26 @@ export async function fetchForecastHistory({ domain, model, limit = 20, accessTo
 export async function runFutureForecast({ domain, model, datasetId, target, location, geoFilters, horizon, featuresDir, accessToken }) {
   const isDemo = !datasetId || datasetId.startsWith('demo_');
   const targetFeaturesDir = featuresDir || (isDemo ? (DOMAIN_FEATURE_ARTIFACTS[domain] || DOMAIN_FEATURE_ARTIFACTS.retail) : undefined);
-  const response = await fetch(`${API_BASE_URL}/api/v1/forecasting/future`, {
-    method: 'POST',
-    headers: getAuthHeaders(accessToken),
-    body: JSON.stringify({
-      domain,
-      model,
-      dataset_id: datasetId,
-      dataset: datasetId,
-      target,
-      location,
-      geo_filters: geoFilters,
-      features_dir: targetFeaturesDir,
-      horizon,
-    }),
-  });
+  const response = await authenticatedFetch(
+    `${API_BASE_URL}/api/v1/forecasting/future`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        domain,
+        model,
+        dataset_id: datasetId,
+        dataset: datasetId,
+        target,
+        location,
+        geo_filters: geoFilters,
+        features_dir: targetFeaturesDir,
+        horizon,
+      }),
+    },
+    accessToken,
+    { timeoutMs: 90000 },
+  );
   return parseJsonResponse(response);
 }
 
@@ -419,11 +453,11 @@ export async function compareModels({ domain, datasetId, target, location, geoFi
   if (models && models.length > 0) {
     body.models = models;
   }
-  const response = await fetch(`${API_BASE_URL}/api/v1/forecasting/compare`, {
-    method: 'POST',
-    headers: getAuthHeaders(accessToken),
-    body: JSON.stringify(body),
-  });
+  const response = await authenticatedFetch(
+    `${API_BASE_URL}/api/v1/forecasting/compare`,
+    { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) },
+    accessToken,
+  );
   return parseJsonResponse(response);
 }
 
@@ -457,11 +491,12 @@ export async function explainForecast({
   if (sampleIndex !== undefined && sampleIndex !== null && Number.isFinite(Number(sampleIndex))) {
     body.sample_index = Number(sampleIndex);
   }
-  const response = await fetch(`${API_BASE_URL}/api/v1/explainability/explain`, {
-    method: 'POST',
-    headers: getAuthHeaders(accessToken),
-    body: JSON.stringify(body),
-  });
+  const response = await authenticatedFetch(
+    `${API_BASE_URL}/api/v1/explainability/explain`,
+    { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) },
+    accessToken,
+    { timeoutMs: 90000 },
+  );
   return parseJsonResponse(response);
 }
 
@@ -489,61 +524,70 @@ export async function generateXaiNarrative({
   metrics,
   accessToken,
 }) {
-  const response = await fetch(`${API_BASE_URL}/api/v1/explainability/narrative`, {
-    method: 'POST',
-    headers: getAuthHeaders(accessToken),
-    body: JSON.stringify({
-      domain,
-      model,
-      dataset_id: datasetId,
-      dataset_name: datasetName,
-      dataset_hash: datasetHash,
-      target,
-      method,
-      explanation_type: explanationType,
-      view_mode: viewMode,
-      sample_index: sampleIndex,
-      timestamp,
-      prediction,
-      actual_value: actualValue,
-      base_value: baseValue,
-      intercept,
-      forecast_trend: forecastTrend,
-      features,
-      shap_contributions: shapContributions,
-      feature_importance: featureImportance,
-      feature_attributions: featureAttributions,
-      metrics,
-    }),
-  });
+  const response = await authenticatedFetch(
+    `${API_BASE_URL}/api/v1/explainability/narrative`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        domain,
+        model,
+        dataset_id: datasetId,
+        dataset_name: datasetName,
+        dataset_hash: datasetHash,
+        target,
+        method,
+        explanation_type: explanationType,
+        view_mode: viewMode,
+        sample_index: sampleIndex,
+        timestamp,
+        prediction,
+        actual_value: actualValue,
+        base_value: baseValue,
+        intercept,
+        forecast_trend: forecastTrend,
+        features,
+        shap_contributions: shapContributions,
+        feature_importance: featureImportance,
+        feature_attributions: featureAttributions,
+        metrics,
+      }),
+    },
+    accessToken,
+  );
   return parseJsonResponse(response);
 }
 
 export async function fetchLlmExplanation({ domain, model, datasetId, target, location, geoFilters, featuresDir, accessToken }) {
   const isDemo = !datasetId || datasetId.startsWith('demo_');
   const targetFeaturesDir = featuresDir || (isDemo ? (DOMAIN_FEATURE_ARTIFACTS[domain] || DOMAIN_FEATURE_ARTIFACTS.retail) : undefined);
-  const response = await fetch(`${API_BASE_URL}/api/v1/explainability/llm-explanation`, {
-    method: 'POST',
-    headers: getAuthHeaders(accessToken),
-    body: JSON.stringify({
-      domain,
-      model,
-      dataset_id: datasetId,
-      dataset: datasetId,
-      target,
-      location,
-      geo_filters: geoFilters,
-      features_dir: targetFeaturesDir,
-    }),
-  });
+  const response = await authenticatedFetch(
+    `${API_BASE_URL}/api/v1/explainability/llm-explanation`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        domain,
+        model,
+        dataset_id: datasetId,
+        dataset: datasetId,
+        target,
+        location,
+        geo_filters: geoFilters,
+        features_dir: targetFeaturesDir,
+      }),
+    },
+    accessToken,
+  );
   return parseJsonResponse(response);
 }
 
 
 
-export async function fetchDashboardSummary({ recentLimit = 10 } = {}) {
+export async function fetchDashboardSummary({ recentLimit = 10, domain } = {}) {
   const params = new URLSearchParams();
   if (recentLimit != null) params.set('recent_limit', String(recentLimit));
+  if (domain) params.set('domain', String(domain).toLowerCase().trim());
   const response = await fetch(`${API_BASE_URL}/api/v1/dashboard?${params.toString()}`);
   return parseJsonResponse(response);
 }

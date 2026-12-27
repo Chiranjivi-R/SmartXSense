@@ -190,29 +190,18 @@ class ForecastExplainer:
             except Exception:
                 pass
 
-        # Model-agnostic feature importance fallback for LSTM / tree fallback
-        feature_names = getattr(self.forecaster, "feature_names", None) or [c for c in eval_df.columns if c not in ("timestamp", "sales", "demand_mw")]
-        if not feature_names:
-            feature_names = list(eval_df.columns)
-
-        n_feats = len(feature_names)
-        base_imp = 1.0 / max(1, n_feats)
-        global_imp = {feat: round(base_imp, 4) for feat in feature_names}
-        features_list = [{"feature": feat, "importance": round(base_imp, 4)} for feat in feature_names]
-
-        nl_text = generate_natural_language_explanation(features_list, self.model_name, is_local=False)
-
+        # No genuine SHAP attributions available for sequence/fallback models — never return uniform placeholders.
         return {
-            "status": "success",
+            "status": "unavailable",
             "model": self.model_name,
             "method": method,
-            "explainer": "sequence_attribution" if self.model_name in ("lstm", "cnn_lstm") else ("hybrid_ensemble" if self.model_name == "hybrid" else "feature_importance"),
-            "feature_importance": global_imp,
-            "global_feature_importance": global_imp,
-            "features": features_list,
-            "top_features": feature_names[:10],
-            "natural_language_explanation": nl_text,
-            "explanation_status": "computed",
+            "explainer": None,
+            "feature_importance": {},
+            "global_feature_importance": {},
+            "features": [],
+            "top_features": [],
+            "natural_language_explanation": f"SHAP explanation unavailable for model '{self.model_name}'.",
+            "explanation_status": "unavailable",
         }
 
     def explain_local(
@@ -318,29 +307,22 @@ class ForecastExplainer:
                 f"LIME local explanation requires non-empty training data for model '{self.model_name}'."
             )
 
-        # Fallback local explanation for sequence & hybrid models
-        feature_names = getattr(self.forecaster, "feature_names", None) or [c for c in eval_df.columns if c not in ("timestamp", "sales", "demand_mw")]
-        if not feature_names:
-            feature_names = list(eval_df.columns)
-
-        n_feats = len(feature_names)
-        base_val = 1.0 / max(1, n_feats)
-        local_attributions = {feat: round(base_val, 4) for feat in feature_names}
-        features_list = [{"feature": feat, "importance": round(base_val, 4)} for feat in feature_names]
-
+        # No genuine local SHAP attributions available for sequence/fallback models — never return uniform placeholders.
         sample_idx = min(max(0, sample_index), len(eval_df) - 1) if not eval_df.empty else 0
-        sample_row = eval_df.iloc[sample_idx] if not eval_df.empty else {}
-        ts_val = str(sample_row.get("timestamp", sample_idx))
-        nl_text = generate_natural_language_explanation(features_list, self.model_name, is_local=True)
-
-        return {
+        ts_val = _extract_sample_timestamp(eval_df, sample_idx)
+        res_unavail: dict[str, Any] = {
+            "status": "unavailable",
             "model": self.model_name,
+            "explanation_type": "local",
             "method": method_clean,
             "sample_index": sample_idx,
-            "timestamp": ts_val,
-            "explainer": "sequence_attribution" if self.model_name in ("lstm", "cnn_lstm") else ("hybrid_ensemble" if self.model_name == "hybrid" else "tabular_attribution"),
-            "local_attributions": local_attributions,
-            "features": features_list,
-            "natural_language_explanation": nl_text,
-            "explanation_status": "computed",
+            "explainer": None,
+            "shap_contributions": {},
+            "local_attributions": {},
+            "features": [],
+            "natural_language_explanation": f"SHAP local explanation unavailable for model '{self.model_name}'.",
+            "explanation_status": "unavailable",
         }
+        if ts_val is not None:
+            res_unavail["timestamp"] = ts_val
+        return res_unavail

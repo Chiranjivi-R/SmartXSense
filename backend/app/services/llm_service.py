@@ -266,8 +266,23 @@ def call_groq_api(
                     logger.info("LLM provider succeeded: provider=groq model=%s json_mode=%s", model_name, json_mode)
                     return text
         elif resp.status_code == 429:
-            _GROQ_COOLDOWN_UNTIL = time.monotonic() + 120.0
-            logger.warning(f"Groq API rate-limited (HTTP 429) for model '{model_name}'; falling back cleanly.")
+            cooldown_seconds = 120.0
+            try:
+                raw_retry_after = (getattr(resp, "headers", None) or {}).get("Retry-After")
+                if raw_retry_after is None:
+                    raw_retry_after = (getattr(resp, "headers", None) or {}).get("retry-after")
+                if isinstance(raw_retry_after, (str, int, float)):
+                    parsed_retry = float(str(raw_retry_after).strip())
+                    if parsed_retry > 0:
+                        cooldown_seconds = min(1800.0, max(120.0, parsed_retry))
+            except (TypeError, ValueError):
+                cooldown_seconds = 120.0
+            _GROQ_COOLDOWN_UNTIL = time.monotonic() + cooldown_seconds
+            logger.warning(
+                "Groq API rate-limited (HTTP 429) for model '%s'; cooldown=%.0fs; falling back cleanly.",
+                model_name,
+                cooldown_seconds,
+            )
         else:
             logger.warning(f"Groq API returned HTTP {resp.status_code} for model '{model_name}': {resp.text[:200]}")
     except Exception as err:
@@ -287,7 +302,7 @@ def call_ollama_api(
     disable_think: bool = False,
 ) -> str | None:
     """Call local Ollama Chat API with configurable timeout and optional structured JSON output."""
-    req_timeout = timeout if timeout is not None else _get_config_int("OLLAMA_TIMEOUT_SECONDS", 20)
+    req_timeout = timeout if timeout is not None else _get_config_int("OLLAMA_TIMEOUT_SECONDS", 40)
     req_tokens = num_predict if num_predict is not None else _get_config_int("LLM_EXPLANATION_MAX_TOKENS", 600, minimum=64)
     url = f"{base_url.rstrip('/')}/api/chat"
     payload: dict[str, Any] = {
@@ -363,7 +378,11 @@ def generate_deterministic_explanation(context: dict[str, Any]) -> str:
         situation_lines.append(f"The forecast indicates stable {target} demand with moderate periodic fluctuations.")
 
     if rmse is not None and isinstance(rmse, (int, float)) and mae is not None and isinstance(mae, (int, float)):
-        situation_lines.append(f"On the held-out test evaluation data, the model achieved an RMSE of {rmse:,.2f} and an MAE of {mae:,.2f}.")
+        mape_part = ""
+        if isinstance(mape, (int, float)):
+            mape_pct = mape * 100 if mape <= 1.0 else mape
+            mape_part = f" and a MAPE of {mape_pct:.2f}%"
+        situation_lines.append(f"On the held-out test evaluation data, the model achieved an RMSE of {rmse:,.2f}, an MAE of {mae:,.2f}{mape_part}.")
 
     if r2 is not None and isinstance(r2, (int, float)):
         if r2 > 0:
@@ -454,11 +473,11 @@ def build_structured_summary(context: dict[str, Any]) -> dict[str, Any]:
     r2_desc = "N/A"
     if isinstance(r2_val, (int, float)):
         if r2_val > 0:
-            r2_desc = f"Explains {r2_val * 100:.1f}% of variance"
+            r2_desc = f"Explains {r2_val * 100:.1f}% of variance (R² = {r2_val:.4f})"
         elif abs(r2_val) < 0.05:
-            r2_desc = "Baseline level (R² ≈ 0)"
+            r2_desc = f"Baseline level (R² = {r2_val:.4f})"
         else:
-            r2_desc = f"Negative generalization (R² = {r2_val:.2f})"
+            r2_desc = f"Negative generalization (R² = {r2_val:.4f})"
 
     # Build conditional data quality list — NO FALSE STATEMENTS
     dq_warnings = []
@@ -837,7 +856,7 @@ def generate_xai_narrative(context: dict[str, Any]) -> dict[str, Any]:
     groq_timeout = _get_config_int("GROQ_TIMEOUT_SECONDS", 12)
     ollama_url = _get_config_var("OLLAMA_BASE_URL", "http://localhost:11434")
     ollama_model = _get_config_var("OLLAMA_MODEL", "qwen3:8b")
-    ollama_timeout = _get_config_int("OLLAMA_TIMEOUT_SECONDS", 20)
+    ollama_timeout = _get_config_int("OLLAMA_TIMEOUT_SECONDS", 40)
     max_tokens = _get_config_int("LLM_EXPLANATION_MAX_TOKENS", 450, minimum=128)
 
     sys_prompt, user_prompt = _build_xai_narrative_prompts(context)
@@ -921,7 +940,7 @@ def generate_explanation(context: dict[str, Any]) -> dict[str, Any]:
     groq_timeout = _get_config_int("GROQ_TIMEOUT_SECONDS", 12)
     ollama_url = _get_config_var("OLLAMA_BASE_URL", "http://localhost:11434")
     ollama_model = _get_config_var("OLLAMA_MODEL", "qwen3:8b")
-    ollama_timeout = _get_config_int("OLLAMA_TIMEOUT_SECONDS", 20)
+    ollama_timeout = _get_config_int("OLLAMA_TIMEOUT_SECONDS", 40)
     max_tokens = _get_config_int("LLM_EXPLANATION_MAX_TOKENS", 600, minimum=64)
 
     sys_prompt = _build_system_prompt()

@@ -26,6 +26,19 @@ const MODE_OPTIONS = [
   { id: 'compare', label: 'SHAP vs LIME' },
 ];
 
+// Display-only helper: strip date/timestamp mentions from AI Explanation text without altering backend data.
+function stripTimestampsForDisplay(text) {
+  if (!text) return '';
+  return String(text)
+    .replace(/\s+(?:at|on|for)\s+\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)?/gi, '')
+    .replace(/\b\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)?\b/g, '')
+    .replace(/\s+at\s+this\s+validation\s+timestamp/gi, ' for this observation')
+    .replace(/\s+for\s+this\s+specific\s+timestamp/gi, ' for this observation')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/\s+([.,;:])/g, '$1')
+    .trim();
+}
+
 export default function XaiPanel({
   domain,
   model,
@@ -61,6 +74,7 @@ export default function XaiPanel({
   const [narrativeData, setNarrativeData] = useState(null);
 
   const reqTokenRef = useRef(0);
+  const autoLoadKeyRef = useRef(null);
   const contextKey = `${domain}::${datasetId || ''}::${model || ''}::${target || ''}::${location || ''}::${featuresDir || ''}`;
   const prevContextRef = useRef(contextKey);
 
@@ -69,6 +83,8 @@ export default function XaiPanel({
     if (prevContextRef.current !== contextKey) {
       prevContextRef.current = contextKey;
       reqTokenRef.current += 1;
+      autoLoadKeyRef.current = null;
+      setLoading(false);
       setGlobalData(initialGlobalData || null);
       setShapLocalData(null);
       setLimeLocalData(null);
@@ -153,10 +169,12 @@ export default function XaiPanel({
     }
   };
 
-  // Optional auto-load only when requested (disabled for Electricity in Forecasting tab to preserve on-demand behavior)
+  // Optional auto-load only when requested (deduplicated against React StrictMode double mounts)
   useEffect(() => {
     if (!autoLoad || !isExplainable || mode !== 'shap_global') return;
     if (globalData && !globalData.is_native) return;
+    if (autoLoadKeyRef.current === contextKey) return;
+    autoLoadKeyRef.current = contextKey;
     runExplanation('shap_global', 0);
   }, [autoLoad, contextKey]);
 
@@ -469,11 +487,6 @@ export default function XaiPanel({
           {activeLocalCount !== null && (
             <span style={{ color: THEME.text.muted }}>of {activeLocalCount} rows</span>
           )}
-          {activePayload?.timestamp && (
-            <span style={{ color: THEME.text.secondary, fontFamily: THEME.font.mono }}>
-              Timestamp: <strong style={{ color: THEME.text.primary }}>{activePayload.timestamp}</strong>
-            </span>
-          )}
           {activePayload?.actual_value !== undefined && activePayload?.actual_value !== null && (
             <span style={{ color: THEME.text.secondary }}>
               Actual: <strong style={{ color: THEME.text.primary }}>{formatXaiNumber(activePayload.actual_value, 2)}</strong>
@@ -538,12 +551,6 @@ export default function XaiPanel({
                 <div style={{ fontSize: 18, fontWeight: 700, color: THEME.text.primary, marginTop: 2 }}>
                   {comparison.directionMatchPct !== null ? `${comparison.directionMatchPct.toFixed(0)}%` : 'N/A'}
                   <span style={{ fontSize: 11, color: THEME.text.muted, marginLeft: 6 }}>({comparison.sharedCount} shared)</span>
-                </div>
-              </div>
-              <div style={{ ...STYLES.cardSubtle, padding: 12 }}>
-                <div style={{ fontSize: 11, color: THEME.text.muted, textTransform: 'uppercase' }}>Sample Timestamp</div>
-                <div style={{ fontSize: 12, fontWeight: 600, color: THEME.text.primary, marginTop: 6, fontFamily: THEME.font.mono }}>
-                  {shapLocalData?.timestamp || limeLocalData?.timestamp || `Index ${sampleIndex}`}
                 </div>
               </div>
             </div>
@@ -740,16 +747,6 @@ export default function XaiPanel({
               <span style={{ fontSize: 12, fontWeight: 700, color: THEME.accent.primaryLight, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
                 AI Explanation
               </span>
-              {narrativeData?.provider && (
-                <span style={STYLES.badge(narrativeData.provider === 'groq' ? 'info' : 'warning')}>
-                  {String(narrativeData.provider).toUpperCase()}
-                </span>
-              )}
-              {narrativeData?.fallback_used && narrativeData?.fallback_reason && (
-                <span style={{ fontSize: 11, color: THEME.text.muted }}>
-                  ({String(narrativeData.fallback_reason).replace(/_/g, ' ')})
-                </span>
-              )}
             </div>
             <button
               type="button"
@@ -769,16 +766,23 @@ export default function XaiPanel({
             </div>
           ) : narrativeData?.explanation ? (
             <div style={{ fontSize: 13, color: THEME.text.primary, lineHeight: 1.65, whiteSpace: 'pre-line' }}>
-              {narrativeData.explanation}
+              {stripTimestampsForDisplay(narrativeData.explanation)}
             </div>
-          ) : activePayload?.natural_language_explanation ? (
-            <div style={{ fontSize: 13, color: THEME.text.secondary, lineHeight: 1.6 }}>
-              {activePayload.natural_language_explanation}
-              <div style={{ fontSize: 11, color: THEME.text.muted, marginTop: 6 }}>
-                Grounded deterministic summary. Click <strong>Generate AI Narrative</strong> for an expanded narrative computed directly from these attribution values without rerunning forecasting.
+          ) : activePayload?.natural_language_explanation ? (() => {
+            const rawNl = String(activePayload.natural_language_explanation);
+            const hasLegacyGlobalDirection = mode === 'shap_global' && /positive contribution|negative contribution|plays an important predictive role/i.test(rawNl);
+            const safeNl = hasLegacyGlobalDirection && displayRows.length > 0
+              ? `Global SHAP for ${normalizedModel.replace(/_/g, ' ')} measures overall feature influence across evaluated samples (magnitude only, not direction). Most influential ${viewGranularity === 'groups' ? 'groups' : 'features'}: ${displayRows.slice(0, 3).map((r) => `${r.displayName} (${r.sharePct.toFixed(1)}%)`).join(', ')}.`
+              : stripTimestampsForDisplay(rawNl);
+            return (
+              <div style={{ fontSize: 13, color: THEME.text.secondary, lineHeight: 1.6 }}>
+                {safeNl}
+                <div style={{ fontSize: 11, color: THEME.text.muted, marginTop: 6 }}>
+                  Grounded deterministic summary. Click <strong>Generate AI Narrative</strong> for an expanded narrative computed directly from these attribution values without rerunning forecasting.
+                </div>
               </div>
-            </div>
-          ) : (
+            );
+          })() : (
             <div style={{ fontSize: 12, color: THEME.text.muted }}>
               Click <strong>Generate AI Narrative</strong> to summarize the top attribution drivers directly from the values above without rerunning forecasting.
             </div>

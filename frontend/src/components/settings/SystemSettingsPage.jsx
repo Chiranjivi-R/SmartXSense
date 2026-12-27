@@ -10,12 +10,15 @@ export default function SystemSettingsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [data, setData] = useState(null);
+  const [lastUpdated, setLastUpdated] = useState(null);
 
   const load = async () => {
     setLoading(true);
     setError(null);
     try {
-      setData(await fetchSystemSettings());
+      const response = await fetchSystemSettings();
+      setData(response);
+      setLastUpdated(new Date());
     } catch (err) {
       setError(err.message || 'Unable to load system information.');
       setData(null);
@@ -102,6 +105,30 @@ export default function SystemSettingsPage() {
                 • {note}
               </div>
             ))}
+          </div>
+
+          <div style={STYLES.card}>
+            <div style={{ fontWeight: 600, fontSize: 14, color: THEME.text.primary, marginBottom: 12 }}>
+              Version Information
+            </div>
+            {[
+              ['Application Version', data.application_version || 'N/A'],
+              ['Frontend Version', data.frontend_version || 'N/A'],
+              ['Backend Version', data.backend_version || 'N/A'],
+              ['API Version', data.api_version || 'N/A'],
+            ].map(([label, value]) => (
+              <Row key={label} label={label} value={value} />
+            ))}
+          </div>
+
+          <div style={STYLES.card}>
+            <div style={{ fontWeight: 600, fontSize: 14, color: THEME.text.primary, marginBottom: 12 }}>
+              Last Updated
+            </div>
+            <Row
+              label="Last Telemetry Refresh"
+              value={lastUpdated ? lastUpdated.toLocaleString() : 'N/A'}
+            />
           </div>
         </div>
       )}

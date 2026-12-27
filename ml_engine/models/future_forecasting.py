@@ -592,25 +592,51 @@ def recursive_tabular_future_forecast(
         residual_buffer = init_res
 
     current_ts = last_ts
-    for _ in range(horizon):
-        current_ts = current_ts + offset
-        if current_ts.tzinfo is None:
-            current_ts = current_ts.tz_localize("UTC")
-        else:
-            current_ts = current_ts.tz_convert("UTC")
+    hist_cols = list(history_df.columns)
+    col_set = set(hist_cols)
+    lags, windows = resolve_lags_and_windows(domain, freq, feature_columns=hist_cols)
+    future_timestamps = pd.date_range(last_ts + offset, periods=horizon, freq=freq, tz="UTC")
 
+    # Precompute regional calendar features once for the entire horizon instead of per-step DataFrame allocations.
+    reg_cal_df, _ = add_region_calendar_features(pd.DataFrame({"timestamp": future_timestamps}), region=region)
+    reg_cal_rows = reg_cal_df.drop(columns=["timestamp"], errors="ignore").to_dict(orient="records")
+
+    for step_idx, current_ts in enumerate(future_timestamps):
         if not (current_ts > last_ts):
             raise FutureForecastError("Future timestamp must be strictly after the last historical timestamp")
 
         current_date = current_ts.date()
         row = dict(base)
         row["timestamp"] = current_ts
-        row.update(_calendar_features_for_timestamp(current_ts, domain, region=region))
-        row.update(_lag_rolling_from_history(target_history, domain=domain, frequency=freq, feature_columns=list(history_df.columns)))
+        row["year"] = int(current_ts.year)
+        row["month"] = int(current_ts.month)
+        row["day"] = int(current_ts.day)
+        row["day_of_week"] = int(current_ts.dayofweek)
+        row["quarter"] = int(current_ts.quarter)
+        row["is_weekend"] = int(current_ts.dayofweek >= 5)
+        if domain == "electricity":
+            row["hour"] = int(current_ts.hour)
+        if domain == "retail":
+            row["week_of_month"] = int(((current_ts.day - 1) // 7) + 1)
+        row.update(reg_cal_rows[step_idx])
+        row["calendar_region"] = region
+
+        # Inline lag/rolling lookup using hoisted lags and windows tuples (exact same formulas).
+        n_hist = len(target_history)
+        for lag in lags:
+            row[f"lag_{lag}"] = float(target_history[-lag]) if n_hist >= lag else float("nan")
+        for window in windows:
+            if n_hist >= window:
+                window_vals = np.asarray(target_history[-window:], dtype=float)
+                row[f"rolling_mean_{window}"] = float(np.mean(window_vals))
+                row[f"rolling_std_{window}"] = float(np.std(window_vals, ddof=1)) if window > 1 else 0.0
+            else:
+                row[f"rolling_mean_{window}"] = float("nan")
+                row[f"rolling_std_{window}"] = float("nan")
         row[target_column] = np.nan
 
         # Deterministic payday_week
-        if "payday_week" in history_df.columns:
+        if "payday_week" in col_set:
             days_in_month = current_ts.days_in_month
             row["payday_week"] = 1.0 if (current_ts.day <= 7 or (days_in_month - current_ts.day) <= 2) else 0.0
 
@@ -622,59 +648,54 @@ def recursive_tabular_future_forecast(
         # Deterministic Festival Proximity and Flags
         if fest_dates:
             dist = _compute_festival_distance(current_date, fest_dates)
-            if "festival_distance" in history_df.columns:
+            if "festival_distance" in col_set:
                 row["festival_distance"] = dist
 
             is_fest = 1.0 if current_date in fest_dates else 0.0
-            if "festival_flag" in history_df.columns:
+            if "festival_flag" in col_set:
                 row["festival_flag"] = is_fest
-            if "is_festival" in history_df.columns:
+            if "is_festival" in col_set:
                 row["is_festival"] = int(is_fest)
-            if "holiday_flag" in history_df.columns:
+            if "holiday_flag" in col_set:
                 row["holiday_flag"] = is_fest
-            if "is_holiday" in history_df.columns:
+            if "is_holiday" in col_set:
                 row["is_holiday"] = int(is_fest)
 
             fest_name = named_festivals.get((current_date.month, current_date.day))
-            if "festival_name" in history_df.columns:
+            if "festival_name" in col_set:
                 row["festival_name"] = fest_name
-            if "holiday_name" in history_df.columns:
+            if "holiday_name" in col_set:
                 row["holiday_name"] = fest_name
 
             season_flag = 1.0 if abs(dist) <= 3 else 0.0
-            if "festival_season_flag" in history_df.columns:
+            if "festival_season_flag" in col_set:
                 row["festival_season_flag"] = season_flag
-            if "festival_season" in history_df.columns:
+            if "festival_season" in col_set:
                 row["festival_season"] = fest_name if season_flag == 1.0 else None
 
         # Dynamic Festival Interactions with current recursive values
         fest_indicator = float(row.get("festival_flag", row.get("is_festival", 0.0)))
-        if "fest_x_lag_1" in history_df.columns:
+        if "fest_x_lag_1" in col_set:
             lag1 = float(row.get("lag_1", 0.0)) if not np.isnan(float(row.get("lag_1", 0.0))) else 0.0
             row["fest_x_lag_1"] = fest_indicator * lag1
-        if "fest_x_lag_7" in history_df.columns:
+        if "fest_x_lag_7" in col_set:
             lag7 = float(row.get("lag_7", 0.0)) if not np.isnan(float(row.get("lag_7", 0.0))) else 0.0
             row["fest_x_lag_7"] = fest_indicator * lag7
-        if "fest_x_lag_14" in history_df.columns:
+        if "fest_x_lag_14" in col_set:
             lag14 = float(row.get("lag_14", 0.0)) if not np.isnan(float(row.get("lag_14", 0.0))) else 0.0
             row["fest_x_lag_14"] = fest_indicator * lag14
-        if "fest_x_rolling_mean_7" in history_df.columns:
+        if "fest_x_rolling_mean_7" in col_set:
             rm7 = float(row.get("rolling_mean_7", 0.0)) if not np.isnan(float(row.get("rolling_mean_7", 0.0))) else 0.0
             row["fest_x_rolling_mean_7"] = fest_indicator * rm7
-        if "fest_x_rolling_mean_14" in history_df.columns:
+        if "fest_x_rolling_mean_14" in col_set:
             rm14 = float(row.get("rolling_mean_14", 0.0)) if not np.isnan(float(row.get("rolling_mean_14", 0.0))) else 0.0
             row["fest_x_rolling_mean_14"] = fest_indicator * rm14
-        if "fest_season_x_lag1" in history_df.columns:
+        if "fest_season_x_lag1" in col_set:
             season_flag = float(row.get("festival_season_flag", 0.0))
             lag1 = float(row.get("lag_1", 0.0)) if not np.isnan(float(row.get("lag_1", 0.0))) else 0.0
             row["fest_season_x_lag1"] = season_flag * lag1
 
-        step_df = pd.DataFrame([row])
-        # Preserve historical column order for transformer feature lookup.
-        for col in history_df.columns:
-            if col not in step_df.columns:
-                step_df[col] = np.nan
-        step_df = step_df[history_df.columns]
+        step_df = pd.DataFrame([{col: row.get(col, np.nan) for col in hist_cols}], columns=hist_cols)
 
         if residual_buffer is not None and ar_weights is not None:
             w1 = float(ar_weights.get("lag_1", 0.0))
@@ -940,8 +961,8 @@ def generate_future_forecast(
     tail_len = min(len(history_df), 30)
     tail_df = history_df.tail(tail_len)
     historical_tail = [
-        {"timestamp": str(row["timestamp"]), "actual": float(row[target_column])}
-        for _, row in tail_df.iterrows()
+        {"timestamp": str(ts), "actual": float(val)}
+        for ts, val in zip(tail_df["timestamp"].tolist(), tail_df[target_column].tolist())
     ]
 
     return {

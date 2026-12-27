@@ -35,51 +35,55 @@ export default function ExplainabilityPage() {
   const [domain, setDomain] = useState('retail');
   const [datasets, setDatasets] = useState(DEMO_FALLBACK_DATASETS.retail);
   const [datasetId, setDatasetId] = useState('demo_retail');
+  const [datasetsLoaded, setDatasetsLoaded] = useState(false);
   const [model, setModel] = useState('random_forest');
   const [semanticMappings, setSemanticMappings] = useState(null);
-  const [target, setTarget] = useState(null);
+  const [target, setTarget] = useState('sales');
 
-  // Load available datasets for selected domain (gracefully falls back to demo datasets)
+  // Load available datasets for selected domain (gracefully falls back to demo datasets, never wipes valid list)
   useEffect(() => {
     let cancelled = false;
+    setDatasetsLoaded(false);
     const load = async () => {
       try {
         const res = await fetchDatasets({ domain });
+        if (cancelled) return;
         const rawList = Array.isArray(res?.datasets) ? res.datasets : [];
         const available = rawList.filter((d) => d.file_available !== false);
         const finalList = available.length > 0 ? available : DEMO_FALLBACK_DATASETS[domain];
-        if (!cancelled) {
-          setDatasets(finalList);
-          setDatasetId(finalList[0]?.dataset_id || `demo_${domain}`);
-        }
+        setDatasets(finalList);
+        setDatasetId((prev) => (finalList.some((d) => d.dataset_id === prev) ? prev : (finalList[0]?.dataset_id || `demo_${domain}`)));
       } catch {
-        if (!cancelled) {
-          const fallback = DEMO_FALLBACK_DATASETS[domain];
-          setDatasets(fallback);
-          setDatasetId(fallback[0].dataset_id);
-        }
+        if (cancelled) return;
+        setDatasets((prev) => {
+          const sameDomain = prev.filter((d) => !d.domain || d.domain.toLowerCase() === domain);
+          if (sameDomain.length > 0) return sameDomain;
+          return DEMO_FALLBACK_DATASETS[domain];
+        });
+      } finally {
+        if (!cancelled) setDatasetsLoaded(true);
       }
     };
     load();
     return () => { cancelled = true; };
   }, [domain]);
 
-  // Fetch Phase B/C semantic mappings for Feature Groups classification
+  // Fetch Phase B/C semantic mappings for Feature Groups classification (only changes target if different)
   useEffect(() => {
     let cancelled = false;
     if (!datasetId) return undefined;
+    const defaultTarget = domain === 'electricity' ? 'demand_mw' : 'sales';
     const loadProfile = async () => {
       try {
         const prof = await profileDataset({ datasetId, domain });
-        if (!cancelled) {
-          setSemanticMappings(prof?.semantic_mappings || null);
-          setTarget(prof?.detected_target_column || prof?.target || (domain === 'electricity' ? 'demand_mw' : 'sales'));
-        }
+        if (cancelled) return;
+        setSemanticMappings(prof?.semantic_mappings || null);
+        const resolved = prof?.detected_target_column || prof?.target || defaultTarget;
+        setTarget((prev) => (prev === resolved ? prev : resolved));
       } catch {
-        if (!cancelled) {
-          setSemanticMappings(null);
-          setTarget(domain === 'electricity' ? 'demand_mw' : 'sales');
-        }
+        if (cancelled) return;
+        setSemanticMappings(null);
+        setTarget((prev) => (prev === defaultTarget ? prev : defaultTarget));
       }
     };
     loadProfile();
@@ -117,12 +121,15 @@ export default function ExplainabilityPage() {
               onChange={(e) => {
                 const nextDomain = e.target.value;
                 setDomain(nextDomain);
+                setDatasets(DEMO_FALLBACK_DATASETS[nextDomain]);
+                setDatasetId(`demo_${nextDomain}`);
+                setTarget(nextDomain === 'electricity' ? 'demand_mw' : 'sales');
                 setSemanticMappings(null);
               }}
               style={{ width: '100%', ...STYLES.select }}
             >
               <option value="retail">Retail Demand</option>
-              <option value="electricity">Electricity Grid</option>
+              <option value="electricity">Electricity Load</option>
             </select>
           </div>
 
@@ -173,7 +180,7 @@ export default function ExplainabilityPage() {
         target={target || (domain === 'electricity' ? 'demand_mw' : 'sales')}
         featuresDir={activeFeaturesDir}
         semanticMappings={semanticMappings}
-        autoLoad={domain !== 'electricity'}
+        autoLoad={datasetsLoaded && domain !== 'electricity'}
         onDemandHint={domain === 'electricity'
           ? 'Electricity explainability runs on demand to keep navigation fast. Click Compute SHAP Global or choose another attribution method above.'
           : undefined}

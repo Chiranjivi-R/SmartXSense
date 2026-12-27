@@ -10,6 +10,7 @@ from typing import Any
 
 from ml_engine.history.forecast_history import (
     ForecastHistoryError,
+    get_all_forecast_history_index,
     get_forecast_run,
     list_forecast_history,
 )
@@ -38,6 +39,15 @@ def _safe_history_runs(limit: int = 100) -> list[dict[str, Any]]:
         return []
 
 
+def _safe_all_history_runs() -> list[dict[str, Any]]:
+    try:
+        return get_all_forecast_history_index()
+    except ForecastHistoryError:
+        return []
+    except Exception:
+        return []
+
+
 def _domain_distribution(runs: list[dict[str, Any]]) -> dict[str, int]:
     counts: dict[str, int] = {domain: 0 for domain in SUPPORTED_DOMAINS}
     for run in runs:
@@ -59,41 +69,89 @@ def _model_distribution(runs: list[dict[str, Any]]) -> dict[str, int]:
     return counts
 
 
-def get_dashboard_summary(*, recent_limit: int = 10) -> dict[str, Any]:
-    """Build a real dashboard summary from forecast history metadata."""
+def get_dashboard_summary(*, recent_limit: int = 10, domain: str | None = None) -> dict[str, Any]:
+    """Build a real dashboard summary from complete forecast history metadata.
+
+    When `domain` is supplied ('retail' or 'electricity'), KPI cards, latest execution,
+    latest valid evaluation metrics, model distribution, and recent runs are scoped to
+    that domain, while `overall_total_runs` and `domain_distribution` always reflect
+    complete counts across all domains.
+    """
     if isinstance(recent_limit, bool) or not isinstance(recent_limit, int):
         raise AppSummaryError("Parameter 'recent_limit' must be an integer between 1 and 50")
     if recent_limit < 1 or recent_limit > 50:
         raise AppSummaryError("Parameter 'recent_limit' must be between 1 and 50")
 
-    runs = _safe_history_runs(limit=100)
-    total_runs = len(runs)
-    future_count = sum(1 for run in runs if run.get("forecast_type") == "future")
-    test_count = sum(1 for run in runs if run.get("forecast_type") == "test_evaluation")
+    domain_clean: str | None = None
+    if domain is not None and str(domain).strip():
+        domain_clean = str(domain).lower().strip()
+        if domain_clean not in DOMAIN_TARGET_MAP:
+            raise AppSummaryError(
+                f"Invalid domain '{domain_clean}'. Supported: {SUPPORTED_DOMAINS}"
+            )
 
-    latest = runs[0] if runs else None
+    all_runs = _safe_all_history_runs()
+    overall_total_runs = len(all_runs)
+    domain_dist = _domain_distribution(all_runs)
+    latest_overall = all_runs[0] if all_runs else None
+
+    scoped_runs = (
+        [r for r in all_runs if str(r.get("domain") or "").lower() == domain_clean]
+        if domain_clean
+        else all_runs
+    )
+
+    total_runs = len(scoped_runs)
+    future_count = sum(1 for run in scoped_runs if run.get("forecast_type") == "future")
+    test_count = sum(1 for run in scoped_runs if run.get("forecast_type") == "test_evaluation")
+
+    latest = scoped_runs[0] if scoped_runs else None
+
+    # Use the latest execution in scope that actually carries valid evaluation metrics
+    # (future forecast runs do not have actuals / RMSE / MAPE).
+    latest_metrics_run = next(
+        (
+            r for r in scoped_runs
+            if isinstance(r.get("metrics"), dict)
+            and (r["metrics"].get("rmse") is not None or r["metrics"].get("mape") is not None)
+        ),
+        None,
+    )
     latest_metrics = None
-    if latest and isinstance(latest.get("metrics"), dict):
+    if latest_metrics_run and isinstance(latest_metrics_run.get("metrics"), dict):
         latest_metrics = {
-            key: latest["metrics"].get(key)
+            key: latest_metrics_run["metrics"].get(key)
             for key in ("mae", "rmse", "mape", "r2")
-            if latest["metrics"].get(key) is not None
+            if latest_metrics_run["metrics"].get(key) is not None
         }
+
+    latest_future_run = next(
+        (r for r in scoped_runs if r.get("forecast_type") == "future" and r.get("horizon") is not None),
+        None,
+    )
 
     catalog = get_models_catalog_payload()
     return {
+        "selected_domain": domain_clean,
+        "overall_total_runs": overall_total_runs,
         "total_forecast_runs": total_runs,
+        "domain_total_runs": total_runs,
         "test_evaluation_runs": test_count,
         "future_forecast_runs": future_count,
+        "latest_horizon": latest_future_run.get("horizon") if latest_future_run else None,
         "available_domains": SUPPORTED_DOMAINS,
         "available_models": [item["key"] for item in catalog["models"]],
-        "domain_distribution": _domain_distribution(runs),
-        "model_distribution": _model_distribution(runs),
+        "domain_distribution": domain_dist,
+        "model_distribution": _model_distribution(scoped_runs),
         "latest_forecast": latest,
         "latest_domain": latest.get("domain") if latest else None,
+        "latest_overall_domain": latest_overall.get("domain") if latest_overall else None,
         "latest_model": latest.get("model") if latest else None,
         "latest_metrics": latest_metrics,
-        "recent_runs": runs[:recent_limit],
+        "latest_metrics_run_id": latest_metrics_run.get("run_id") if latest_metrics_run else None,
+        "latest_metrics_model": latest_metrics_run.get("model") if latest_metrics_run else None,
+        "latest_metrics_timestamp": latest_metrics_run.get("timestamp") if latest_metrics_run else None,
+        "recent_runs": scoped_runs[:recent_limit],
         "default_compare_models": DEFAULT_COMPARE_MODELS,
     }
 

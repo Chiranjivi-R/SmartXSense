@@ -10,6 +10,7 @@ import {
   isApplicabilityNaError,
   parseApplicabilityDetails,
   formatUserFacingError,
+  buildUnivariateNotice,
 } from './applicabilityPresentation.js';
 
 describe('applicabilityPresentation helpers', () => {
@@ -289,6 +290,122 @@ describe('applicabilityPresentation helpers', () => {
     assert.equal(details.trainObservations, 0);
     assert.notEqual(details.trainObservations, 56730);
     assert.ok(details.criterion.includes('0 usable training observations available'));
+  });
+
+  it('16. Case C: Builds All Geographic Locations notice for ARIMA and SARIMA', () => {
+    const arimaNotice = buildUnivariateNotice({ kind: 'all_locations', model: 'arima' });
+    assert.equal(arimaNotice.title, 'ARIMA Requires a Specific Location');
+    assert.equal(
+      arimaNotice.message,
+      'All Geographic Locations is currently selected. ARIMA requires a single continuous time series. Please select a specific city from the Geographic Location dropdown to check model availability.'
+    );
+    const sarimaNotice = buildUnivariateNotice({ kind: 'all_locations', model: 'sarima' });
+    assert.equal(sarimaNotice.title, 'SARIMA Requires a Specific Location');
+    assert.ok(sarimaNotice.message.includes('SARIMA requires a single continuous time series.'));
+  });
+
+  it('17. Case B: Preserves INTERLEAVED_PANEL reason and never converts it to minimum-observation error', () => {
+    const interleavedErr =
+      "HTTP 400 — Model 'arima' is not applicable to this dataset: [INTERLEAVED_PANEL] Dataset contains an interleaved multi-entity panel (Interleaved multi-entity panel with product_id (80 unique), city (30 unique)).";
+    const parsed = parseApplicabilityDetails(
+      interleavedErr,
+      { reason_code: 'INTERLEAVED_PANEL', training_observations: 767 },
+      'Bengaluru'
+    );
+    assert.equal(parsed.reasonCode, 'INTERLEAVED_PANEL');
+    assert.ok(!parsed.exactCriterion.includes('minimum model requirements are not met'));
+    assert.ok(parsed.exactCriterion.includes('multiple interleaved products or categories'));
+    const formatted = formatUserFacingError(
+      interleavedErr,
+      { reason_code: 'INTERLEAVED_PANEL', training_observations: 767 },
+      'Bengaluru'
+    );
+    assert.ok(formatted.startsWith('ARIMA Not Applicable'));
+    assert.ok(!formatted.includes('minimum model requirements'));
+
+    const notice = buildUnivariateNotice({ kind: 'interleaved', model: 'arima', selectedCity: 'Bengaluru', availableObs: 30 });
+    assert.equal(notice.title, 'ARIMA Not Applicable');
+    assert.equal(
+      notice.message,
+      'The selected city contains multiple interleaved products or categories. ARIMA requires a single continuous time series. Please select a specific product or use another suitable forecasting model.'
+    );
+  });
+
+  it('18. Case A: Parses ARIMA (30) and SARIMA seasonal minimum observations dynamically', () => {
+    const arimaErr =
+      "HTTP 400 — Model 'arima' is not applicable to this dataset: [INSUFFICIENT_HISTORY] ARIMA requires at least 30 observations for stable parameter estimation (got 25).";
+    const parsedArima = parseApplicabilityDetails(
+      arimaErr,
+      { reason_code: 'INSUFFICIENT_HISTORY', training_observations: 25, minimum_required: 30 },
+      'Bengaluru'
+    );
+    assert.equal(parsedArima.trainObservations, 25);
+    assert.equal(parsedArima.minimumRequired, 30);
+    const noticeArima = buildUnivariateNotice({
+      kind: 'insufficient',
+      model: 'arima',
+      selectedCity: 'Bengaluru',
+      availableObs: 25,
+      requiredObs: 30,
+    });
+    assert.equal(noticeArima.title, 'ARIMA Requirements Not Met');
+    assert.equal(noticeArima.availableObs, 25);
+    assert.equal(noticeArima.requiredObs, 30);
+    assert.equal(noticeArima.message, 'Please select a city with at least 30 usable training observations.');
+
+    const sarimaErr =
+      "HTTP 400 — Model 'sarima' is not applicable to this dataset: [INSUFFICIENT_SEASONAL_HISTORY] SARIMA requires at least 48 observations for seasonal decomposition (got 36).";
+    const parsedSarima = parseApplicabilityDetails(
+      sarimaErr,
+      { reason_code: 'INSUFFICIENT_SEASONAL_HISTORY', training_observations: 36, minimum_required: 48, seasonal_period: 24 },
+      'Delhi'
+    );
+    assert.equal(parsedSarima.trainObservations, 36);
+    assert.equal(parsedSarima.minimumRequired, 48);
+  });
+
+  it('19. Case D: Builds ARIMA Available success notice when requirements are met', () => {
+    const ok = buildUnivariateNotice({ kind: 'available', model: 'arima', selectedCity: 'Pune', availableObs: 60 });
+    assert.equal(ok.variant, 'success');
+    assert.equal(ok.title, 'ARIMA Available');
+    assert.equal(ok.message, 'The selected data meets the model applicability requirements. You can now run the forecast.');
+  });
+
+  it('20. Builds checking notice during Retail city transitions for ARIMA and SARIMA', () => {
+    const checking = buildUnivariateNotice({ kind: 'checking', model: 'arima', selectedCity: 'Ahmedabad' });
+    assert.equal(checking.variant, 'info');
+    assert.equal(checking.title, 'Checking ARIMA Applicability');
+    assert.ok(checking.message.includes('Ahmedabad'));
+    assert.ok(checking.message.includes('ARIMA'));
+  });
+
+  it('21. Handles Trend XGBoost NO_HOURLY_LAG_STRUCTURE with clear title, 4 requirements, and raw reason preserved', () => {
+    const rawTrendErr =
+      "HTTP 400 — Model 'trend_xgboost' is not applicable to this dataset: [NO_HOURLY_LAG_STRUCTURE] Trend XGBoost requires canonical hourly lag features (lag_24, lag_168) and continuous hourly resolution for piecewise trend detrending.";
+    assert.equal(isApplicabilityNaError(rawTrendErr), true);
+
+    const parsed = parseApplicabilityDetails(rawTrendErr, { reason_code: 'NO_HOURLY_LAG_STRUCTURE' });
+    assert.equal(parsed.specificModel, 'trend_xgboost');
+    assert.equal(parsed.reasonCode, 'NO_HOURLY_LAG_STRUCTURE');
+
+    const formatted = formatUserFacingError(rawTrendErr, { reason_code: 'NO_HOURLY_LAG_STRUCTURE' });
+    assert.ok(!formatted.includes('HTTP 400'));
+    assert.ok(formatted.startsWith('Trend XGBoost Not Applicable'));
+
+    const notice = buildUnivariateNotice({
+      kind: 'no_hourly_lag_structure',
+      model: 'trend_xgboost',
+      rawReason: rawTrendErr,
+    });
+    assert.equal(notice.title, 'Trend XGBoost Not Applicable');
+    assert.equal(notice.reasonCode, 'NO_HOURLY_LAG_STRUCTURE');
+    assert.deepEqual(notice.requirements, [
+      'Hourly data',
+      'lag_24 feature',
+      'lag_168 feature',
+      'Continuous hourly observations',
+    ]);
+    assert.equal(notice.rawReason, rawTrendErr);
   });
 });
 

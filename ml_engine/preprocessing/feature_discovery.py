@@ -1573,6 +1573,14 @@ def discover_features_and_resolve_schema(
             return True
         if any(kw in clean for kw in ("country", "state", "city", "region", "district", "location", "zone", "temp", "wind", "humid", "rain", "holiday")):
             return True
+        # Engineered time-series, calendar, festival, and standard macro/catalog descriptors
+        # do not require external LLM semantic classification.
+        if (
+            clean in {"hour", "week_of_month", "payday_week", "category", "city_tier", "inflation_rate", "repo_rate", "unemployment_rate", "baseline_trend", "residual_ar_correction"}
+            or clean.startswith(("lag_", "rolling_", "ewma_", "ewm_", "diff_", "pct_change", "fest_", "festival", "cpi_", "wpi_", "gdp_", "fuel_price_"))
+            or re.match(r"^(?:lag|rolling|roll)\d+", clean)
+        ):
+            return True
         return False
 
     unresolved_columns: list[str] = []

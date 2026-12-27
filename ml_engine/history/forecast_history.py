@@ -240,6 +240,17 @@ def record_forecast_run(
     return summary
 
 
+def get_all_forecast_history_index(
+    *,
+    history_root: Path | str | None = None,
+) -> list[dict[str, Any]]:
+    """Return all lightweight history index summaries newest-first (read-only, no truncation)."""
+    root = resolve_history_root(history_root)
+    with _LOCK:
+        index = _load_index(root)
+    return sorted(index, key=lambda item: str(item.get("timestamp", "")), reverse=True)
+
+
 def list_forecast_history(
     *,
     domain: str | None = None,

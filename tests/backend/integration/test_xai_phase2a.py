@@ -357,6 +357,8 @@ def test_xai_narrative_all_six_modes_and_provider_fallback_honesty():
 
 def test_pii_filtered_from_lime_feature_attributions_rules():
     """Verify forbidden PII/identifier tokens cannot leak through LIME rule strings."""
+    from backend.app.services.ml_service import clear_explain_cache
+    clear_explain_cache()
     mocked_lime = {
         "explanation_type": "local",
         "method": "lime",
@@ -396,6 +398,8 @@ def test_pii_filtered_from_lime_feature_attributions_rules():
 
 def test_pii_filtered_from_hybrid_local_shap_responses():
     """Verify forbidden PII/identifier fields cannot leak through Hybrid Local SHAP outputs."""
+    from backend.app.services.ml_service import clear_explain_cache
+    clear_explain_cache()
     class _FakeExplainer:
         def explain_local(self, eval_df, sample_index=0):
             return {

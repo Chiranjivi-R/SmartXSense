@@ -11,10 +11,14 @@ const APPLICABILITY_KEYWORDS = [
   'insufficient forecasting history',
   'eligible training observation criterion not met',
   'insufficient_history',
+  'insufficient_seasonal_history',
   'insufficient_sequence_history',
   'fewer_than_two_components',
   'interleaved_panel',
+  'no_hourly_lag_structure',
+  'canonical hourly lag features',
   'unsuitable time-series structure',
+  'requires at least',
   'minimum 10 required',
   'insufficient observations',
   'dataset has only',
@@ -57,7 +61,7 @@ export function isApplicabilityNaError(errMessage) {
  * @param {object|number|null} context - Context object (e.g. geoMeta) or total row count
  * @returns {object|null}
  */
-export function parseApplicabilityDetails(errMessage, context = null) {
+export function parseApplicabilityDetails(errMessage, context = null, selectedLocation = '') {
   if (!errMessage || !isApplicabilityNaError(errMessage)) {
     return null;
   }
@@ -65,6 +69,15 @@ export function parseApplicabilityDetails(errMessage, context = null) {
   let trainObs = null;
   let minRequired = null;
   let specificModel = null;
+  let reasonCode = null;
+  const resolvedLocation =
+    (selectedLocation && String(selectedLocation).trim()) ||
+    (context && typeof context === 'object' && context.selected_location ? String(context.selected_location).trim() : '') ||
+    '';
+
+  if (context && typeof context === 'object' && context.reason_code) {
+    reasonCode = String(context.reason_code).toUpperCase().trim();
+  }
 
   const isAutoSelect =
     errMessage.toLowerCase().includes('no eligible models') ||
@@ -75,6 +88,14 @@ export function parseApplicabilityDetails(errMessage, context = null) {
     const modelMatch = errMessage.match(/Model\s+'([^']+)'\s+is not applicable/i);
     if (modelMatch) {
       specificModel = modelMatch[1].trim();
+    }
+    if (!reasonCode) {
+      const codeMatch = errMessage.match(/\[([A-Z_]+)\]/);
+      if (codeMatch) {
+        reasonCode = codeMatch[1].toUpperCase();
+      } else if (/interleaved multi-entity panel/i.test(errMessage)) {
+        reasonCode = 'INTERLEAVED_PANEL';
+      }
     }
   }
 
@@ -166,11 +187,16 @@ export function parseApplicabilityDetails(errMessage, context = null) {
   }
 
   // 2. Minimum required observations extraction
-  const minMatch = errMessage.match(/minimum\s+(\d+)\s+required/i) ||
-                   errMessage.match(/at least\s+(\d+)\s+training observations/i) ||
-                   errMessage.match(/requires >\s*(\d+)/i);
-  if (minMatch) {
-    minRequired = parseInt(minMatch[1], 10);
+  if (context && typeof context === 'object' && typeof context.minimum_required === 'number') {
+    minRequired = context.minimum_required;
+  }
+  if (minRequired === null) {
+    const minMatch = errMessage.match(/minimum\s+(\d+)\s+required/i) ||
+                     errMessage.match(/at least\s+(\d+)\s+(?:training\s+)?observations?/i) ||
+                     errMessage.match(/requires >\s*(\d+)/i);
+    if (minMatch) {
+      minRequired = parseInt(minMatch[1], 10);
+    }
   }
 
   const splitMatch = errMessage.match(/(?:has only|has)\s+(\d+)\s+unique timestamps?;\s*at least\s+(\d+)\s+are required/i);
@@ -207,7 +233,18 @@ export function parseApplicabilityDetails(errMessage, context = null) {
     }
   } else {
     // Specific model selection
-    if (trainObs !== null && minRequired !== null) {
+    const modelUpper = (specificModel || '').toUpperCase().replace(/_/g, ' ');
+    if (reasonCode === 'INTERLEAVED_PANEL') {
+      const subject = resolvedLocation ? 'The selected city' : 'This dataset';
+      const hint = resolvedLocation
+        ? 'Please select a specific product or use another suitable forecasting model.'
+        : 'Please filter to a single entity/product or use another suitable forecasting model.';
+      exactCriterion = `${subject} contains multiple interleaved products or categories. ${modelUpper || 'This model'} requires a single continuous time series. ${hint}`;
+      criterion = exactCriterion;
+    } else if (reasonCode === 'NO_HOURLY_LAG_STRUCTURE') {
+      exactCriterion = 'Requires hourly data, lag_24 feature, lag_168 feature, and continuous hourly observations for piecewise trend detrending.';
+      criterion = exactCriterion;
+    } else if (trainObs !== null && minRequired !== null) {
       exactCriterion = `${trainObs} usable training observations available; minimum ${minRequired} required.`;
       criterion = exactCriterion;
     } else if (trainObs !== null) {
@@ -220,7 +257,11 @@ export function parseApplicabilityDetails(errMessage, context = null) {
   }
 
   const explanation =
-    'Forecasting cannot be performed for the selected location because the available training history does not satisfy the minimum requirements of the applicable models.';
+    reasonCode === 'INTERLEAVED_PANEL' && !isAutoSelect
+      ? (criterion)
+      : reasonCode === 'NO_HOURLY_LAG_STRUCTURE' && !isAutoSelect
+        ? criterion
+        : 'Forecasting cannot be performed for the selected location because the available training history does not satisfy the minimum requirements of the applicable models.';
 
   return {
     isApplicabilityNa: true,
@@ -233,7 +274,106 @@ export function parseApplicabilityDetails(errMessage, context = null) {
     training_observations: trainObs,
     minimumRequired: minRequired,
     specificModel,
+    reasonCode,
+    selectedLocation: resolvedLocation || null,
   };
+}
+
+/**
+ * Build a structured applicability notice for ARIMA / SARIMA selection states.
+ *
+ * Cases:
+ * - 'all_locations': All Geographic Locations is selected on a multi-location Retail dataset.
+ * - 'insufficient': Specific city/dataset has fewer than required observations (dynamic count).
+ * - 'interleaved': Interleaved multi-entity panel (e.g., product_id / category).
+ * - 'available': All model applicability requirements satisfied.
+ */
+export function buildUnivariateNotice({ kind, model, selectedCity = '', availableObs = null, requiredObs = null, rawReason = null }) {
+  const modelLabel = String(model || 'arima').toUpperCase();
+  if (kind === 'no_hourly_lag_structure') {
+    return {
+      variant: 'warning',
+      kind,
+      model: String(model || 'trend_xgboost').toLowerCase(),
+      reasonCode: 'NO_HOURLY_LAG_STRUCTURE',
+      title: 'Trend XGBoost Not Applicable',
+      message: 'This dataset does not provide the hourly structure required for Trend XGBoost piecewise trend detrending. Choose a compatible hourly dataset or select another forecasting model such as XGBoost, Random Forest, or Hybrid.',
+      requirements: [
+        'Hourly data',
+        'lag_24 feature',
+        'lag_168 feature',
+        'Continuous hourly observations',
+      ],
+      rawReason: rawReason || null,
+      selectedCity: selectedCity || null,
+      availableObs,
+      requiredObs: null,
+    };
+  }
+  if (kind === 'checking') {
+    return {
+      variant: 'info',
+      kind,
+      model: String(model || 'arima').toLowerCase(),
+      title: `Checking ${modelLabel} Applicability`,
+      message: selectedCity
+        ? `Checking whether ${selectedCity} meets ${modelLabel} applicability requirements...`
+        : `Checking ${modelLabel} applicability requirements...`,
+      selectedCity: selectedCity || null,
+      availableObs: null,
+      requiredObs: null,
+    };
+  }
+  if (kind === 'all_locations') {
+    return {
+      variant: 'info',
+      kind,
+      model: String(model || 'arima').toLowerCase(),
+      title: `${modelLabel} Requires a Specific Location`,
+      message: `All Geographic Locations is currently selected. ${modelLabel} requires a single continuous time series. Please select a specific city from the Geographic Location dropdown to check model availability.`,
+      selectedCity: null,
+      availableObs: null,
+      requiredObs: null,
+    };
+  }
+  if (kind === 'interleaved') {
+    return {
+      variant: 'warning',
+      kind,
+      model: String(model || 'arima').toLowerCase(),
+      title: `${modelLabel} Not Applicable`,
+      message: `${selectedCity ? 'The selected city' : 'This dataset'} contains multiple interleaved products or categories. ${modelLabel} requires a single continuous time series. Please select a specific product or use another suitable forecasting model.`,
+      selectedCity: selectedCity || null,
+      availableObs,
+      requiredObs: null,
+    };
+  }
+  if (kind === 'insufficient') {
+    const reqText = requiredObs != null ? requiredObs : (String(model || '').toLowerCase() === 'sarima' ? 35 : 30);
+    return {
+      variant: 'warning',
+      kind,
+      model: String(model || 'arima').toLowerCase(),
+      title: `${modelLabel} Requirements Not Met`,
+      message: `Please select a city with at least ${reqText} usable training observations.`,
+      selectedCity: selectedCity || null,
+      availableObs,
+      requiredObs: reqText,
+    };
+  }
+  if (kind === 'available') {
+    return {
+      variant: 'success',
+      kind,
+      model: String(model || 'arima').toLowerCase(),
+      title: `${modelLabel} Available`,
+      message: 'The selected data meets the model applicability requirements. You can now run the forecast.',
+      selectedCity: selectedCity || null,
+      availableObs,
+      requiredObs,
+    };
+  }
+  return null;
 }
 
 /**
@@ -243,18 +383,26 @@ export function parseApplicabilityDetails(errMessage, context = null) {
  *
  * @param {string} errMessage
  * @param {object|number|null} context
+ * @param {string} selectedLocation
  * @returns {string}
  */
-export function formatUserFacingError(errMessage, context = null) {
+export function formatUserFacingError(errMessage, context = null, selectedLocation = '') {
   if (!errMessage || typeof errMessage !== 'string') return '';
   if (!isApplicabilityNaError(errMessage)) {
     return errMessage;
   }
 
-  const details = parseApplicabilityDetails(errMessage, context);
+  const details = parseApplicabilityDetails(errMessage, context, selectedLocation);
   if (!details) return errMessage;
 
   if (details.specificModel) {
+    if (details.reasonCode === 'INTERLEAVED_PANEL') {
+      const modelLabel = details.specificModel.toUpperCase().replace(/_/g, ' ');
+      return `${modelLabel} Not Applicable — ${details.exactCriterion}`;
+    }
+    if (details.reasonCode === 'NO_HOURLY_LAG_STRUCTURE') {
+      return `Trend XGBoost Not Applicable — ${details.exactCriterion}`;
+    }
     const formattedModel = details.specificModel
       .replace(/_/g, ' ')
       .replace(/\b\w/g, (c) => c.toUpperCase());

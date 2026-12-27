@@ -1,7 +1,7 @@
 // SmartXSense: Overview Dashboard
 // Refactored with minimalist SaaS styling, Lucide icons, and unified design tokens.
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   TrendingUp,
   Layers,
@@ -45,32 +45,47 @@ const formatTime = (ts) => {
   });
 };
 
-export default function OverviewDashboard({ onNavigate } = {}) {
+export default function OverviewDashboard({ onNavigate, selectedDomain = 'retail', onDomainChange } = {}) {
+  const activeDomain = ['retail', 'electricity'].includes(String(selectedDomain || '').toLowerCase())
+    ? String(selectedDomain).toLowerCase()
+    : 'retail';
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [data, setData] = useState(null);
+  const reqTokenRef = useRef(0);
 
-  const load = async () => {
+  const load = async (targetDomain = activeDomain) => {
+    const token = ++reqTokenRef.current;
     setLoading(true);
     setError(null);
     try {
-      const res = await fetchDashboardSummary({ recentLimit: 10 });
+      const res = await fetchDashboardSummary({ recentLimit: 10, domain: targetDomain });
+      if (token !== reqTokenRef.current) return;
       setData(res);
     } catch (err) {
+      if (token !== reqTokenRef.current) return;
       setError(err.message || 'Unable to load dashboard summary.');
-      setData(null);
     } finally {
-      setLoading(false);
+      if (token === reqTokenRef.current) setLoading(false);
     }
   };
 
   useEffect(() => {
-    load();
-  }, []);
+    load(activeDomain);
+  }, [activeDomain]);
+
+  const handleDomainSelect = (nextDomain) => {
+    if (nextDomain === activeDomain) return;
+    if (typeof onDomainChange === 'function') {
+      onDomainChange(nextDomain);
+    }
+  };
 
   const latest = data?.latest_forecast;
   const metrics = data?.latest_metrics || {};
   const domainDist = data?.domain_distribution || {};
+  const overallTotal = data?.overall_total_runs ?? Object.values(domainDist).reduce((sum, n) => sum + Number(n || 0), 0);
+  const horizonUnit = activeDomain === 'electricity' ? 'h' : 'd';
 
   return (
     <div style={{ fontFamily: THEME.font.sans }}>
@@ -81,18 +96,48 @@ export default function OverviewDashboard({ onNavigate } = {}) {
             System Overview
           </h1>
           <p style={{ margin: '4px 0 0', fontSize: 13, color: THEME.text.secondary }}>
-            Real-time telemetry and aggregated execution summaries across forecasting domains.
+            Real-time telemetry and domain-synchronized execution summaries for {activeDomain === 'electricity' ? 'Electricity Load' : 'Retail Demand'}.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={load}
-          disabled={loading}
-          style={STYLES.btnSecondary}
-        >
-          <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
-          <span>{loading ? 'Refreshing...' : 'Refresh'}</span>
-        </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', gap: 4, background: THEME.bg.surfaceSubtle, padding: 3, borderRadius: THEME.radius.md, border: `1px solid ${THEME.bg.borderSubtle}` }}>
+            {[
+              { id: 'retail', label: 'Retail Demand' },
+              { id: 'electricity', label: 'Electricity Load' },
+            ].map((opt) => {
+              const isSelected = activeDomain === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => handleDomainSelect(opt.id)}
+                  style={{
+                    background: isSelected ? THEME.accent.primarySubtle : 'transparent',
+                    border: `1px solid ${isSelected ? THEME.accent.primaryBorder : 'transparent'}`,
+                    color: isSelected ? THEME.accent.primaryLight : THEME.text.secondary,
+                    borderRadius: THEME.radius.sm,
+                    padding: '5px 12px',
+                    fontSize: 12,
+                    fontWeight: isSelected ? 600 : 500,
+                    cursor: 'pointer',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+          <button
+            type="button"
+            onClick={() => load(activeDomain)}
+            disabled={loading}
+            style={STYLES.btnSecondary}
+          >
+            <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
+            <span>{loading ? 'Refreshing...' : 'Refresh'}</span>
+          </button>
+        </div>
       </div>
 
       {error && (
@@ -111,12 +156,46 @@ export default function OverviewDashboard({ onNavigate } = {}) {
           {/* Key Metrics Grid */}
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: 14, marginBottom: 20 }}>
             {[
-              { label: 'Total Runs', value: data.total_forecast_runs ?? 0, icon: TrendingUp },
-              { label: 'Active Domain', value: data.latest_domain || '—', icon: Layers },
-              { label: 'Primary Model', value: (data.latest_model || '—').replace(/_/g, ' '), icon: Cpu },
-              { label: 'Latest RMSE', value: formatNumber(metrics.rmse), icon: Activity },
-              { label: 'Latest MAPE', value: formatMape(metrics.mape), icon: Percent },
-              { label: 'Future Horizons', value: data.future_forecast_runs ?? 0, icon: Calendar },
+              {
+                label: 'Total Runs',
+                value: Number(data.total_forecast_runs ?? 0).toLocaleString(),
+                sub: `${Number(overallTotal).toLocaleString()} overall`,
+                icon: TrendingUp,
+              },
+              {
+                label: 'Active Domain',
+                value: activeDomain === 'electricity' ? 'Electricity' : 'Retail',
+                sub: data.latest_overall_domain
+                  ? `Latest run: ${data.latest_overall_domain}`
+                  : null,
+                icon: Layers,
+              },
+              {
+                label: 'Primary Model',
+                value: (data.latest_model || '—').replace(/_/g, ' '),
+                sub: data.latest_metrics_model && data.latest_metrics_model !== data.latest_model
+                  ? `Metrics: ${String(data.latest_metrics_model).replace(/_/g, ' ')}`
+                  : null,
+                icon: Cpu,
+              },
+              {
+                label: 'Latest RMSE',
+                value: formatNumber(metrics.rmse),
+                sub: data.latest_metrics_model ? String(data.latest_metrics_model).replace(/_/g, ' ') : null,
+                icon: Activity,
+              },
+              {
+                label: 'Latest MAPE',
+                value: formatMape(metrics.mape),
+                sub: data.latest_metrics_model ? String(data.latest_metrics_model).replace(/_/g, ' ') : null,
+                icon: Percent,
+              },
+              {
+                label: 'Future Horizons',
+                value: data.future_forecast_runs ?? 0,
+                sub: data.latest_horizon != null ? `Latest: ${data.latest_horizon}${horizonUnit}` : null,
+                icon: Calendar,
+              },
             ].map((card) => {
               const Icon = card.icon;
               return (
@@ -141,6 +220,11 @@ export default function OverviewDashboard({ onNavigate } = {}) {
                   <div style={{ marginTop: 10, fontSize: 20, fontWeight: 700, color: THEME.text.primary, fontFamily: THEME.font.mono, textTransform: 'capitalize' }}>
                     {card.value}
                   </div>
+                  {card.sub && (
+                    <div style={{ marginTop: 4, fontSize: 11, color: THEME.text.muted, textTransform: 'capitalize' }}>
+                      {card.sub}
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -167,6 +251,7 @@ export default function OverviewDashboard({ onNavigate } = {}) {
                         <th style={STYLES.th}>Domain</th>
                         <th style={STYLES.th}>Model</th>
                         <th style={STYLES.th}>Type</th>
+                        <th style={STYLES.th}>Horizon</th>
                         <th style={STYLES.th}>RMSE</th>
                       </tr>
                     </thead>
@@ -196,8 +281,11 @@ export default function OverviewDashboard({ onNavigate } = {}) {
                           <td style={{ ...STYLES.td, fontSize: 12, color: THEME.text.secondary }}>
                             {run.forecast_type === 'future' ? 'Future' : 'Test'}
                           </td>
+                          <td style={{ ...STYLES.td, fontFamily: THEME.font.mono, fontSize: 12, color: THEME.text.secondary, whiteSpace: 'nowrap' }}>
+                            {run.horizon != null ? `h=${run.horizon}` : '—'}
+                          </td>
                           <td style={{ ...STYLES.td, fontFamily: THEME.font.mono, fontSize: 12 }}>
-                            {run.metrics?.rmse != null ? formatNumber(run.metrics.rmse) : (run.horizon != null ? `h=${run.horizon}` : '—')}
+                            {run.metrics?.rmse != null ? formatNumber(run.metrics.rmse) : '—'}
                           </td>
                         </tr>
                       ))}
@@ -217,11 +305,15 @@ export default function OverviewDashboard({ onNavigate } = {}) {
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                   {Object.entries(domainDist).map(([domain, count]) => (
-                    <div key={domain} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '8px 10px', background: THEME.bg.surfaceSubtle, borderRadius: THEME.radius.md, border: `1px solid ${THEME.bg.borderSubtle}`, fontSize: 13 }}>
-                      <span style={{ textTransform: 'capitalize', color: THEME.text.secondary, fontWeight: 500 }}>{domain}</span>
-                      <span style={{ fontWeight: 700, color: THEME.text.primary, fontFamily: THEME.font.mono }}>{count} runs</span>
+                    <div key={domain} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '8px 10px', background: THEME.bg.surfaceSubtle, borderRadius: THEME.radius.md, border: `1px solid ${domain === activeDomain ? THEME.accent.primaryBorder : THEME.bg.borderSubtle}`, fontSize: 13 }}>
+                      <span style={{ textTransform: 'capitalize', color: domain === activeDomain ? THEME.accent.primaryLight : THEME.text.secondary, fontWeight: domain === activeDomain ? 600 : 500 }}>{domain}</span>
+                      <span style={{ fontWeight: 700, color: THEME.text.primary, fontFamily: THEME.font.mono }}>{Number(count).toLocaleString()} runs</span>
                     </div>
                   ))}
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: THEME.text.muted, padding: '2px 4px 0' }}>
+                    <span>Overall Total Runs</span>
+                    <span style={{ fontFamily: THEME.font.mono, color: THEME.text.secondary }}>{Number(overallTotal).toLocaleString()}</span>
+                  </div>
                 </div>
               )}
 

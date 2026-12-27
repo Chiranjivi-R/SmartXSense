@@ -31,6 +31,10 @@ import {
 } from 'lucide-react';
 import { THEME, STYLES } from '../../styles/theme';
 import XaiPanel from '../xai/XaiPanel';
+import {
+  formatFutureModelStatus,
+  sliceFutureHistoricalTail,
+} from '../../utils/futureHorizonDisplay';
 
 import {
   LineChart, Line, BarChart, Bar, Cell,
@@ -68,6 +72,7 @@ import {
   isApplicabilityNaError,
   parseApplicabilityDetails,
   formatUserFacingError,
+  buildUnivariateNotice,
 } from '../../utils/applicabilityPresentation';
 import {
   buildConfirmationTargetOptions,
@@ -162,7 +167,7 @@ const formatFeatureName = (name) => {
 
 const DOMAIN_CONTEXTS = {
   retail: 'Forecasting retail sales demand using historical sales, pricing, economic indicators, calendar signals, and lag features.',
-  electricity: 'Forecasting electricity grid demand using temporal patterns, historical load, and rolling aggregate features.',
+  electricity: 'Forecasting electricity load demand using temporal patterns, historical load, and rolling aggregate features.',
 };
 
 /**
@@ -570,6 +575,7 @@ export default function ForecastDashboard({
 
   const [autoSelectedModel, setAutoSelectedModel] = useState(null);
   const [autoSelectReason, setAutoSelectReason] = useState(null);
+  const [modelApplicabilityNotice, setModelApplicabilityNotice] = useState(null);
 
   const [explainLoading, setExplainLoading] = useState(false);
   const [explainData, setExplainData] = useState(null);
@@ -623,6 +629,10 @@ export default function ForecastDashboard({
   const [exportStatus, setExportStatus] = useState(null);
   const canManageDatasets = ['admin', 'analyst', 'data_scientist'].includes(String(userRole).toLowerCase());
   const domainRequestToken = useRef(0);
+  const datasetsRequestToken = useRef(0);
+  const lastValidDatasetsRef = useRef({});
+  const prevInitialDomainRef = useRef(initialDomain);
+  const futureInFlightRef = useRef(false);
   const datasetSessionCache = useRef({});
   const locationForecastCache = useRef({});
   const confirmedMappingsRef = useRef({});
@@ -653,11 +663,17 @@ export default function ForecastDashboard({
   };
 
   const loadDatasets = async (targetDomain = domain, autoSelectId = null) => {
+    const reqToken = ++datasetsRequestToken.current;
+    const isStale = () => reqToken !== datasetsRequestToken.current;
     setDatasetsLoading(true);
     setDatasetsError(null);
     try {
       const res = await fetchDatasets({ domain: targetDomain, accessToken });
+      if (isStale()) return null;
       const list = Array.isArray(res?.datasets) ? res.datasets : [];
+      if (list.length > 0) {
+        lastValidDatasetsRef.current[targetDomain] = list;
+      }
       setDatasetsList(list);
 
       let nextSelectedId = autoSelectId;
@@ -674,12 +690,20 @@ export default function ForecastDashboard({
       }
       return list;
     } catch (err) {
+      if (isStale()) return null;
       console.error('Failed to load dataset registry:', err);
       setDatasetsError(err.message || 'Unable to load dataset registry.');
-      setDatasetsList([]);
+      // Preserve previously loaded valid datasets for this domain instead of wiping to 0 on temporary failure.
+      const fallbackValid = lastValidDatasetsRef.current[targetDomain];
+      if (Array.isArray(fallbackValid) && fallbackValid.length > 0) {
+        setDatasetsList(fallbackValid);
+        return fallbackValid;
+      }
       return [];
     } finally {
-      setDatasetsLoading(false);
+      if (!isStale()) {
+        setDatasetsLoading(false);
+      }
     }
   };
 
@@ -786,22 +810,27 @@ export default function ForecastDashboard({
     }
   };
 
-  // Sync state if initialDomain prop changes
+  // Sync state only when initialDomain prop actually changes (avoid duplicate mount fetch racing init)
   useEffect(() => {
+    if (prevInitialDomainRef.current === initialDomain) return;
+    prevInitialDomainRef.current = initialDomain;
     handleDomainSwitch(initialDomain);
   }, [initialDomain]);
 
-  // Initial forecast on mount: loads datasets and automatically triggers handleDatasetChange for default dataset
+  // Initial forecast on mount: loads datasets once and triggers handleDatasetChange for default dataset
   useEffect(() => {
+    let cancelled = false;
     const init = async () => {
       const list = await loadDatasets(initialDomain);
+      if (cancelled || !Array.isArray(list)) return;
       const defaultDs = list.find(isDatasetAvailable) || list[0];
       if (defaultDs?.dataset_id) {
         await handleDatasetChange(defaultDs.dataset_id, initialDomain, 'auto_select');
       }
-      loadForecastHistory();
+      if (!cancelled) loadForecastHistory();
     };
     init();
+    return () => { cancelled = true; };
   }, []);
 
   // Clear stale state when domain changes
@@ -812,7 +841,7 @@ export default function ForecastDashboard({
     compareInFlightRef.current = false;
     setDomain(newDomain);
     setSelectedDatasetId(null);
-    setDatasetsList([]);
+    setDatasetsList(lastValidDatasetsRef.current[newDomain] || []);
     setModel('auto_select');
     setUploadDomain(newDomain);
     setGeoFilters({ country: '', state: '', district: '', region: '', city: '', location: '' });
@@ -836,6 +865,7 @@ export default function ForecastDashboard({
     }
 
     const list = await loadDatasets(newDomain);
+    if (!Array.isArray(list)) return;
     const defaultDs = list.find(isDatasetAvailable) || list[0];
     if (defaultDs?.dataset_id) {
       await handleDatasetChange(defaultDs.dataset_id, newDomain, 'auto_select');
@@ -903,6 +933,7 @@ export default function ForecastDashboard({
     setFutureData(null);
     setAutoSelectedModel(null);
     setAutoSelectReason(null);
+    setModelApplicabilityNotice(null);
     setForecastError(null);
     setCompareError(null);
     setExplainError(null);
@@ -971,13 +1002,24 @@ export default function ForecastDashboard({
         const resolvedModel = cachedForecast.model || targetModel;
         setModel(resolvedModel);
 
-        let recModel = cachedForecast.model;
+        let recModel = null;
         if (cachedForecast.validation_benchmark) {
           setCompareData(cachedForecast.validation_benchmark);
-          recModel = cachedForecast.validation_benchmark.recommended_model || cachedForecast.model;
-          setAutoSelectedModel(recModel);
+          const benchRec = cachedForecast.validation_benchmark.recommended_model || null;
+          const wasAutoSelected =
+            cachedForecast.selection_method === 'validation_rmse' ||
+            cachedForecast.auto_selected === true ||
+            (Boolean(benchRec) &&
+              String(cachedForecast.model || '').toLowerCase() === String(benchRec).toLowerCase() &&
+              /auto|validation|recommended/i.test(String(cachedForecast.selection_reason || '')));
+          if (wasAutoSelected) {
+            recModel = benchRec;
+            setAutoSelectedModel(benchRec);
+          } else {
+            setAutoSelectedModel(null);
+          }
         } else {
-          setAutoSelectedModel(cachedForecast.model);
+          setAutoSelectedModel(null);
         }
 
         let expData = null;
@@ -1034,23 +1076,55 @@ export default function ForecastDashboard({
     }
   };
 
-  // Location switch runner: immediately clears old location forecast and runs new forecast
+  // Location switch runner: immediately clears old location forecast and preserves manual model selection
   const handleLocationChange = async (nextFilters, locLabel = '') => {
     domainRequestToken.current += 1;
     const requestToken = domainRequestToken.current;
     setGeoFilters(nextFilters);
     setSelectedLocation(locLabel);
 
-    const cacheKey = `${selectedDatasetId}_${locLabel || '__all__'}`;
+    const isManualModel = Boolean(model && model !== 'auto_select');
+    const isRetailUnivariate = domain === 'retail' && isManualModel && ['arima', 'sarima'].includes(String(model).toLowerCase());
+
+    // Retail + ARIMA/SARIMA + All Geographic Locations: never auto-run or change model
+    if (isRetailUnivariate && !locLabel) {
+      setForecastData(null);
+      setCompareData(null);
+      setExplainData(null);
+      setFutureData(null);
+      setForecastError(null);
+      setAutoSelectedModel(null);
+      setAutoSelectReason(null);
+      setModelApplicabilityNotice(buildUnivariateNotice({ kind: 'all_locations', model }));
+      setForecastLoading(false);
+      return;
+    }
+
+    const cacheKey = `${selectedDatasetId}_${locLabel || '__all__'}_${model}`;
     const cachedLoc = locationForecastCache.current[cacheKey];
-    if (cachedLoc && cachedLoc.forecastData) {
+    const cacheModelMatches =
+      cachedLoc &&
+      (!isManualModel || String(cachedLoc.model || '').toLowerCase() === String(model).toLowerCase());
+    if (cacheModelMatches && cachedLoc.forecastData) {
       setForecastData(cachedLoc.forecastData);
       setCompareData(cachedLoc.compareData || null);
       setExplainData(cachedLoc.explainData || null);
       setFutureData(cachedLoc.futureData || null);
-      setAutoSelectedModel(cachedLoc.autoSelectedModel);
-      setAutoSelectReason(cachedLoc.autoSelectReason || null);
-      setModel(cachedLoc.model || model);
+      setAutoSelectedModel(isManualModel ? null : cachedLoc.autoSelectedModel);
+      setAutoSelectReason(isManualModel ? null : (cachedLoc.autoSelectReason || null));
+      setModelApplicabilityNotice(
+        isRetailUnivariate
+          ? buildUnivariateNotice({
+              kind: 'available',
+              model,
+              selectedCity: locLabel,
+              availableObs: cachedLoc.forecastData?.training_rows ?? null,
+            })
+          : null
+      );
+      if (!isManualModel && cachedLoc.model) {
+        setModel(cachedLoc.model);
+      }
       setForecastError(null);
       setForecastLoading(false);
       return;
@@ -1063,12 +1137,18 @@ export default function ForecastDashboard({
     setForecastError(null);
     setAutoSelectedModel(null);
     setAutoSelectReason(null);
+    setModelApplicabilityNotice(
+      isRetailUnivariate
+        ? buildUnivariateNotice({ kind: 'checking', model, selectedCity: locLabel })
+        : null
+    );
     setForecastLoading(true);
 
-    // Fast-path: check if location forecast exists in storage
+    // Fast-path: check if location forecast exists in storage for the CURRENT model (when manual)
     try {
       const latestRes = await fetchLatestForecast({
         datasetId: selectedDatasetId,
+        model: isManualModel ? model : undefined,
         location: locLabel || undefined,
         domain,
         accessToken,
@@ -1076,19 +1156,38 @@ export default function ForecastDashboard({
 
       if (requestToken !== domainRequestToken.current) return;
 
-      if (latestRes && latestRes.has_forecast && latestRes.forecast) {
-        const cachedForecast = latestRes.forecast;
-        setForecastData(cachedForecast);
-        const resolvedModel = cachedForecast.model || model;
-        setModel(resolvedModel);
+      const cachedForecast = latestRes?.forecast;
+      const latestModelMatches =
+        cachedForecast &&
+        (!isManualModel || String(cachedForecast.model || '').toLowerCase() === String(model).toLowerCase());
 
-        let recModel = cachedForecast.model;
+      if (latestRes && latestRes.has_forecast && latestModelMatches) {
+        setForecastData(cachedForecast);
+        const resolvedModel = isManualModel ? model : (cachedForecast.model || model);
+        if (!isManualModel) {
+          setModel(resolvedModel);
+        }
+
+        let recModel = null;
         if (cachedForecast.validation_benchmark) {
           setCompareData(cachedForecast.validation_benchmark);
-          recModel = cachedForecast.validation_benchmark.recommended_model || cachedForecast.model;
-          setAutoSelectedModel(recModel);
+          const benchRec = cachedForecast.validation_benchmark.recommended_model || null;
+          const wasAutoSelected =
+            !isManualModel && (
+              cachedForecast.selection_method === 'validation_rmse' ||
+              cachedForecast.auto_selected === true ||
+              (Boolean(benchRec) &&
+                String(cachedForecast.model || '').toLowerCase() === String(benchRec).toLowerCase() &&
+                /auto|validation|recommended/i.test(String(cachedForecast.selection_reason || '')))
+            );
+          if (wasAutoSelected) {
+            recModel = benchRec;
+            setAutoSelectedModel(benchRec);
+          } else {
+            setAutoSelectedModel(null);
+          }
         } else {
-          setAutoSelectedModel(cachedForecast.model);
+          setAutoSelectedModel(null);
         }
 
         let expData = null;
@@ -1108,8 +1207,19 @@ export default function ForecastDashboard({
           setExplainData(expData);
         }
 
+        if (isRetailUnivariate) {
+          setModelApplicabilityNotice(
+            buildUnivariateNotice({
+              kind: 'available',
+              model,
+              selectedCity: locLabel,
+              availableObs: cachedForecast?.training_rows ?? null,
+            })
+          );
+        }
+
         locationForecastCache.current[cacheKey] = {
-          model: resolvedModel,
+          model: cachedForecast.model || resolvedModel,
           forecastData: cachedForecast,
           compareData: cachedForecast.validation_benchmark || null,
           explainData: expData,
@@ -1125,6 +1235,7 @@ export default function ForecastDashboard({
       if (requestToken !== domainRequestToken.current) return;
     }
 
+    if (requestToken !== domainRequestToken.current) return;
     handleRunForecast(model, domain, undefined, false, nextFilters, locLabel, geoMeta, selectedDatasetId);
   };
 
@@ -1173,6 +1284,29 @@ export default function ForecastDashboard({
     setForecastData(null); // Clear previous graph immediately
     setAutoSelectedModel(null);
     setAutoSelectReason(null);
+    const isUnivariateModel = ['arima', 'sarima'].includes(String(targetModel || '').toLowerCase());
+    const hasLocationDropdown = Boolean(activeGeoMeta?.has_geography && activeGeoMeta?.available_locations?.length > 0);
+    if (targetDomain === 'retail' && isUnivariateModel && hasLocationDropdown && !activeLoc) {
+      setModelApplicabilityNotice(buildUnivariateNotice({ kind: 'all_locations', model: targetModel }));
+      setForecastLoading(false);
+      return;
+    }
+    if (targetDomain === 'retail' && String(targetModel || '').toLowerCase() === 'trend_xgboost') {
+      console.warn("Trend XGBoost applicability blocked: [NO_HOURLY_LAG_STRUCTURE] Retail domain does not provide canonical hourly lag features (lag_24, lag_168).");
+      setModelApplicabilityNotice(buildUnivariateNotice({
+        kind: 'no_hourly_lag_structure',
+        model: 'trend_xgboost',
+        selectedCity: activeLoc,
+        rawReason: "[NO_HOURLY_LAG_STRUCTURE] Trend XGBoost requires canonical hourly lag features (lag_24, lag_168) and continuous hourly resolution for piecewise trend detrending.",
+      }));
+      setForecastLoading(false);
+      return;
+    }
+    if (targetDomain === 'retail' && isUnivariateModel && activeLoc) {
+      setModelApplicabilityNotice(buildUnivariateNotice({ kind: 'checking', model: targetModel, selectedCity: activeLoc }));
+    } else {
+      setModelApplicabilityNotice(null);
+    }
 
     let actualModel = targetModel;
     let recModel = null;
@@ -1238,6 +1372,14 @@ export default function ForecastDashboard({
 
       if (requestToken !== domainRequestToken.current) return;
       setForecastData(res);
+      if (targetDomain === 'retail' && isUnivariateModel) {
+        setModelApplicabilityNotice(buildUnivariateNotice({
+          kind: 'available',
+          model: actualModel,
+          selectedCity: activeLoc,
+          availableObs: res?.training_rows ?? null,
+        }));
+      }
       loadForecastHistory();
 
       if (activeDatasetId) {
@@ -1252,14 +1394,14 @@ export default function ForecastDashboard({
           geoFilters: activeGeo,
           selectedLocation: activeLoc,
         };
-        const locKey = `${activeDatasetId}_${activeLoc || '__all__'}`;
+        const locKey = `${activeDatasetId}_${activeLoc || '__all__'}_${targetModel}`;
         locationForecastCache.current[locKey] = {
           model: actualModel,
           forecastData: res,
           compareData: compResult || null,
           explainData: null,
           futureData: null,
-          autoSelectedModel: actualModel,
+          autoSelectedModel: targetModel === 'auto_select' ? actualModel : null,
         };
       }
 
@@ -1287,8 +1429,42 @@ export default function ForecastDashboard({
       }
     } catch (err) {
       console.error('Forecast error:', err);
+      if (requestToken !== domainRequestToken.current) return;
       if (isApplicabilityNaError(err.message)) {
-        setForecastError(formatUserFacingError(err.message, err.data || activeGeoMeta, activeLoc));
+        const parsed = parseApplicabilityDetails(err.message, err.data || activeGeoMeta, activeLoc);
+        if (parsed && parsed.reasonCode === 'NO_HOURLY_LAG_STRUCTURE') {
+          setModelApplicabilityNotice(buildUnivariateNotice({
+            kind: 'no_hourly_lag_structure',
+            model: actualModel,
+            selectedCity: activeLoc,
+            availableObs: parsed.trainObservations,
+            rawReason: err.message,
+          }));
+          setForecastError(null);
+        } else if (['arima', 'sarima'].includes(String(actualModel || '').toLowerCase()) && parsed) {
+          if (parsed.reasonCode === 'INTERLEAVED_PANEL') {
+            setModelApplicabilityNotice(buildUnivariateNotice({
+              kind: 'interleaved',
+              model: actualModel,
+              selectedCity: activeLoc,
+              availableObs: parsed.trainObservations,
+            }));
+            setForecastError(null);
+          } else if (parsed.reasonCode === 'INSUFFICIENT_HISTORY' || parsed.reasonCode === 'INSUFFICIENT_SEASONAL_HISTORY') {
+            setModelApplicabilityNotice(buildUnivariateNotice({
+              kind: 'insufficient',
+              model: actualModel,
+              selectedCity: activeLoc,
+              availableObs: parsed.trainObservations,
+              requiredObs: parsed.minimumRequired,
+            }));
+            setForecastError(null);
+          } else {
+            setForecastError(formatUserFacingError(err.message, err.data || activeGeoMeta, activeLoc));
+          }
+        } else {
+          setForecastError(formatUserFacingError(err.message, err.data || activeGeoMeta, activeLoc));
+        }
       } else {
         setForecastError(err.message || 'Forecast request failed. Please verify backend service.');
       }
@@ -1421,6 +1597,7 @@ export default function ForecastDashboard({
   const isFutureModelSupported = futureSupportedModels.includes(futureModel);
 
   const handleRunFutureForecast = async () => {
+    if (futureInFlightRef.current) return;
     const requestToken = domainRequestToken.current;
     if (!forecastReadiness.canForecast) {
       setFutureError(forecastReadiness.blockingReason || 'Dataset is not ready for forecasting.');
@@ -1431,6 +1608,8 @@ export default function ForecastDashboard({
       return;
     }
     const effectiveTarget = confirmedMappingsRef.current[selectedDatasetId]?.target || selectedTargetOverride;
+    futureInFlightRef.current = true;
+    setFutureData(null);
     setFutureLoading(true);
     setFutureError(null);
     try {
@@ -1443,14 +1622,17 @@ export default function ForecastDashboard({
         geoFilters,
         horizon: Number(futureHorizon),
         featuresDir: getActiveFeaturesDir(),
+        accessToken,
       });
       if (requestToken !== domainRequestToken.current) return;
       setFutureData(res);
       loadForecastHistory();
     } catch (err) {
       console.error('Future forecast error:', err);
+      if (requestToken !== domainRequestToken.current) return;
       setFutureError(err.message || 'Future forecast request failed. Please verify backend service.');
     } finally {
+      futureInFlightRef.current = false;
       setFutureLoading(false);
     }
   };
@@ -1672,7 +1854,10 @@ export default function ForecastDashboard({
   const futureChartData = useMemo(() => {
     if (!futureData) return [];
     const points = [];
-    const hist = futureData.historical_tail || [];
+    const hist = sliceFutureHistoricalTail(
+      futureData.historical_tail || [],
+      futureData.horizon ?? futureHorizon,
+    );
     const preds = futureData.predictions || [];
 
     // Add historical tail observations
@@ -1704,9 +1889,19 @@ export default function ForecastDashboard({
     return points;
   }, [futureData]);
 
-  const activeModelDisplay = autoSelectedModel
-    ? (autoSelectedModel === 'n/a' ? 'Auto Select (N/A — No Applicable Model)' : `${autoSelectedModel.replace('_', ' ')} (Auto Selected)`)
-    : (forecastData?.model || model).replace('_', ' ');
+  const executedModel = forecastData?.model || null;
+  const activeModelDisplay = autoSelectedModel === 'n/a'
+    ? 'Auto Select (N/A — No Applicable Model)'
+    : autoSelectedModel && (!executedModel || executedModel === autoSelectedModel)
+      ? `${autoSelectedModel.replace('_', ' ')} (Auto Selected)`
+      : (executedModel || model).replace('_', ' ');
+  const recommendedDiffersModel = (
+    compareData?.recommended_model &&
+    executedModel &&
+    String(compareData.recommended_model).toLowerCase() !== String(executedModel).toLowerCase()
+  )
+    ? compareData.recommended_model
+    : null;
 
   const isExplainableModel = ['random_forest', 'xgboost', 'trend_xgboost', 'lstm', 'cnn_lstm', 'hybrid'].includes(forecastData?.model || model);
   const filteredRegistryDatasets = datasetsList.filter((ds) => {
@@ -1770,7 +1965,7 @@ export default function ForecastDashboard({
             </span>
           </div>
           <p style={{ fontSize: 13, color: COLORS.text.secondary, margin: '4px 0 0' }}>
-            Consolidated demand forecasting workspace, dataset lifecycle management, and historical audit log.
+            Complete demand forecasting workspace, dataset management, and forecast history.
           </p>
         </div>
       </div>
@@ -1934,7 +2129,7 @@ export default function ForecastDashboard({
             <div style={{ display: 'flex', gap: 8 }}>
               {[
                 { id: 'retail', label: 'Retail Demand', sub: 'Sales & Inventory' },
-                { id: 'electricity', label: 'Electricity Load', sub: 'Grid System MW' },
+                { id: 'electricity', label: 'Electricity Load', sub: 'Electricity Demand (MW)' },
               ].map((d) => (
                 <button
                   key={d.id}
@@ -2058,8 +2253,15 @@ export default function ForecastDashboard({
                 return customFeaturesDir ? 'Uploaded Dataset' : `Demo Dataset: ${domain.toUpperCase()}`;
               })()}
             </div>
-            <div style={{ fontSize: 12, color: COLORS.text.secondary, marginTop: 2, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span>Active Model: <span style={{ color: COLORS.primary, fontWeight: 700, textTransform: 'capitalize' }}>{activeModelDisplay}</span></span>
+            <div style={{ fontSize: 12, color: COLORS.text.secondary, marginTop: 2, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+              <span>
+                Active Model: <span style={{ color: COLORS.primary, fontWeight: 700, textTransform: 'capitalize' }}>{activeModelDisplay}</span>
+                {recommendedDiffersModel && (
+                  <span style={{ color: COLORS.text.muted, marginLeft: 8, textTransform: 'capitalize' }}>
+                    (Recommended: {recommendedDiffersModel.replace('_', ' ')})
+                  </span>
+                )}
+              </span>
               {forecastData?.execution && (
                 <span style={{ fontSize: 11, color: forecastData.execution.artifact_reused ? COLORS.success : COLORS.warning, fontWeight: 700 }}>
                   {forecastData.execution.artifact_reused ? 'Artifact Reused' : 'Model Trained'} ({forecastData.execution.execution_time_ms} ms)
@@ -2144,10 +2346,73 @@ export default function ForecastDashboard({
         )}
       </div>
 
+      {/* ARIMA / SARIMA Applicability Notice */}
+      {modelApplicabilityNotice && (
+        <div
+          role="status"
+          style={{
+            background: modelApplicabilityNotice.variant === 'success'
+              ? `${COLORS.success}15`
+              : modelApplicabilityNotice.variant === 'info'
+                ? 'rgba(56, 189, 248, 0.1)'
+                : `${COLORS.warning}15`,
+            border: `1px solid ${
+              modelApplicabilityNotice.variant === 'success'
+                ? `${COLORS.success}44`
+                : modelApplicabilityNotice.variant === 'info'
+                  ? 'rgba(56, 189, 248, 0.35)'
+                  : `${COLORS.warning}44`
+            }`,
+            borderRadius: 12,
+            padding: '14px 18px',
+            display: 'flex',
+            alignItems: 'flex-start',
+            gap: 12,
+          }}
+        >
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            <div style={{
+              fontSize: 14,
+              fontWeight: 700,
+              color: modelApplicabilityNotice.variant === 'success'
+                ? COLORS.success
+                : modelApplicabilityNotice.variant === 'info'
+                  ? THEME.semantic.info
+                  : COLORS.warning,
+            }}>
+              {modelApplicabilityNotice.title}
+            </div>
+            {modelApplicabilityNotice.kind === 'insufficient' && (
+              <div style={{ fontSize: 12, color: COLORS.text.secondary, display: 'flex', flexWrap: 'wrap', gap: 16 }}>
+                {modelApplicabilityNotice.selectedCity && (
+                  <span>Selected City: <strong style={{ color: COLORS.text.primary }}>{modelApplicabilityNotice.selectedCity}</strong></span>
+                )}
+                {modelApplicabilityNotice.availableObs != null && (
+                  <span>Available Training Observations: <strong style={{ color: COLORS.text.primary }}>{modelApplicabilityNotice.availableObs}</strong></span>
+                )}
+                {modelApplicabilityNotice.requiredObs != null && (
+                  <span>Required Training Observations: <strong style={{ color: COLORS.text.primary }}>{modelApplicabilityNotice.requiredObs}</strong></span>
+                )}
+              </div>
+            )}
+            <div style={{ fontSize: 13, color: COLORS.text.primary, lineHeight: 1.45 }}>
+              {modelApplicabilityNotice.message}
+            </div>
+            {Array.isArray(modelApplicabilityNotice.requirements) && modelApplicabilityNotice.requirements.length > 0 && (
+              <ul style={{ margin: '4px 0 0', paddingLeft: 18, fontSize: 12, color: COLORS.text.secondary, lineHeight: 1.55 }}>
+                {modelApplicabilityNotice.requirements.map((req) => (
+                  <li key={req}>{req}</li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Presentation-Safe Error Alert */}
       {forecastError && (
         <div style={{ background: `${COLORS.accent}18`, border: `1px solid ${COLORS.accent}44`, borderRadius: 12, padding: '16px 20px', color: COLORS.accent, fontSize: 14, fontWeight: 600 }}>
-          <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}><AlertTriangle size={15} style={{ flexShrink: 0 }} /><span>{formatUserFacingError(forecastError, geoMeta, selectedLocation)}</span></span>
+          <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}><AlertTriangle size={15} style={{ flexShrink: 0 }} /><span>{forecastError}</span></span>
         </div>
       )}
 
@@ -2419,9 +2684,6 @@ export default function ForecastDashboard({
           </div>
         ))}
       </div>
-      <div style={{ fontSize: 11, color: COLORS.text.muted, marginTop: -6, marginBottom: 8, fontStyle: 'italic' }}>
-        * Note: MAPE can become unstable when actual demand values are zero or very small. SMAPE and WAPE are therefore also reported.
-      </div>
 
 
       {/* ─── Performance Interpretation Banner ─── */}
@@ -2496,9 +2758,20 @@ export default function ForecastDashboard({
                   Performance Summary
                 </div>
                 <div style={{ fontSize: 12, color: COLORS.text.secondary, lineHeight: 1.5 }}>
-                  R²: <strong style={{ color: COLORS.text.primary }}>{forecastData.llm_explanation.structured_summary.performance_summary?.r2_description}</strong>
-                  <br />
-                  Baseline Imp: <strong style={{ color: COLORS.success }}>{forecastData.llm_explanation.structured_summary.performance_summary?.baseline_improvement_pct != null ? `${forecastData.llm_explanation.structured_summary.performance_summary.baseline_improvement_pct}%` : 'N/A'}</strong>
+                  {(() => {
+                    const perfSummary = forecastData.llm_explanation.structured_summary.performance_summary || {};
+                    const r2Val = forecastData.test_metrics?.r2 ?? perfSummary.r2;
+                    const hasR2 = typeof r2Val === 'number' && Number.isFinite(r2Val);
+                    const impVal = forecastData.improvement_pct ?? perfSummary.baseline_improvement_pct;
+                    const hasImp = typeof impVal === 'number' && Number.isFinite(impVal);
+                    return (
+                      <>
+                        R²: <strong style={{ color: COLORS.text.primary }}>{hasR2 ? `${formatNumber(r2Val, 4)} (${(r2Val * 100).toFixed(2)}%)` : 'N/A'}</strong>
+                        <br />
+                        Baseline Imp: <strong style={{ color: COLORS.success }}>{hasImp ? `${impVal}%` : 'N/A'}</strong>
+                      </>
+                    );
+                  })()}
                 </div>
               </div>
 
@@ -2508,11 +2781,14 @@ export default function ForecastDashboard({
                   Important Signals (SHAP)
                 </div>
                 <div style={{ fontSize: 12, color: COLORS.text.secondary, lineHeight: 1.5 }}>
-                  {forecastData.llm_explanation.structured_summary.important_drivers?.length > 0
-                    ? forecastData.llm_explanation.structured_summary.important_drivers.map(formatFeatureName).join(', ')
-                    : (['random_forest', 'xgboost'].includes((forecastData?.model || '').toLowerCase())
-                        ? 'Historical demand signals & lag features'
-                        : 'SHAP feature attribution is available for tree-based models (Random Forest, XGBoost)')}
+                  {(() => {
+                    const drivers = forecastData.llm_explanation.structured_summary.important_drivers || [];
+                    const shapAvailable = forecastData.shap_status !== 'unavailable' && drivers.length > 0;
+                    if (shapAvailable) {
+                      return drivers.map(formatFeatureName).join(', ');
+                    }
+                    return 'SHAP explanation unavailable';
+                  })()}
                 </div>
               </div>
 
@@ -2830,13 +3106,10 @@ export default function ForecastDashboard({
               Future Forecast
             </h3>
             <p style={{ fontSize: 12, color: COLORS.text.secondary, margin: '4px 0 0', maxWidth: 720 }}>
-              Out-of-sample demand forecast beyond the last historical timestamp. Actual values are not available.
+              Projected demand beyond the last recorded historical timestamp.
             </p>
           </div>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-            <span style={{ background: `${COLORS.warning}18`, color: COLORS.warning, border: `1px solid ${COLORS.warning}44`, borderRadius: 8, padding: '4px 10px', fontSize: 11, fontWeight: 700 }}>
-              Future Forecast — Actual values are not available
-            </span>
             <button
               type="button"
               onClick={() => handleExport('future', 'csv')}
@@ -2883,6 +3156,7 @@ export default function ForecastDashboard({
               value={futureModel}
               onChange={(e) => {
                 setFutureModel(e.target.value);
+                setFutureData(null);
                 setFutureError(null);
               }}
               style={{
@@ -3014,26 +3288,170 @@ export default function ForecastDashboard({
           </div>
         </div>
 
-        {!isFutureModelSupported && (
-          <div style={{ background: `${COLORS.accent}15`, border: `1px solid ${COLORS.accent}44`, borderRadius: 10, padding: '10px 14px', color: COLORS.accent, fontSize: 13, marginBottom: 12 }}>
-            Future forecasting is not currently supported for model {futureModel}. Choose Random Forest, XGBoost, or Hybrid{domain === 'electricity' ? ' (or ARIMA / SARIMA / Trend XGBoost)' : ''}.
-          </div>
-        )}
+        {!isFutureModelSupported && (() => {
+          const labelMap = {
+            naive: 'Naive',
+            seasonal_naive: 'Seasonal Naive',
+            arima: 'ARIMA',
+            sarima: 'SARIMA',
+            random_forest: 'Random Forest',
+            xgboost: 'XGBoost',
+            trend_xgboost: 'Trend XGBoost',
+            lstm: 'LSTM',
+            cnn_lstm: 'CNN-LSTM',
+            hybrid: 'Hybrid',
+          };
+          const modelLabel = labelMap[String(futureModel || '').toLowerCase()] || String(futureModel || '').toUpperCase().replace(/_/g, ' ');
+          return (
+            <div
+              role="status"
+              style={{
+                background: `${COLORS.warning}15`,
+                border: `1px solid ${COLORS.warning}44`,
+                borderRadius: 10,
+                padding: '12px 14px',
+                color: COLORS.warning,
+                fontSize: 13,
+                marginBottom: 12,
+                display: 'flex',
+                alignItems: 'flex-start',
+                gap: 8,
+              }}
+            >
+              <Info size={15} style={{ flexShrink: 0, marginTop: 2 }} />
+              <div>
+                <div style={{ fontWeight: 700, marginBottom: 2 }}>
+                  Future Forecast Not Available
+                </div>
+                <div style={{ color: COLORS.text.primary, lineHeight: 1.45 }}>
+                  {`Future forecasting is not supported for the selected ${modelLabel} model. Please select a supported forecasting model to generate future predictions.`}
+                </div>
+              </div>
+            </div>
+          );
+        })()}
 
-        {futureError && (
-          <div style={{ background: `${COLORS.accent}18`, border: `1px solid ${COLORS.accent}44`, borderRadius: 10, padding: '12px 14px', color: COLORS.accent, fontSize: 13, marginBottom: 12 }}>
-            <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}><AlertCircle size={14} /><span>{futureError}</span></span>
+        {isFutureModelSupported && (() => {
+          const activeFreq =
+            futureData?.frequency
+            || forecastData?.dataset_context?.frequency
+            || datasetProfile?.temporal_frequency
+            || uploadProcess?.detected_frequency
+            || (domain === 'electricity' ? 'h' : 'D');
+          const hNum = Number(futureHorizon);
+          const longThresholdByFreq = {
+            '15min': 288,
+            '30min': 144,
+            h: 168,
+            hourly: 168,
+            D: 30,
+            daily: 30,
+            W: 12,
+            weekly: 12,
+            MS: 12,
+            monthly: 12,
+          };
+          const threshold = longThresholdByFreq[activeFreq] ?? (domain === 'electricity' ? 168 : 30);
+          if (!Number.isFinite(hNum) || hNum < threshold) return null;
+          return (
+            <div
+              role="status"
+              style={{
+                background: `${COLORS.warning}15`,
+                border: `1px solid ${COLORS.warning}44`,
+                borderRadius: 10,
+                padding: '10px 14px',
+                color: COLORS.warning,
+                fontSize: 13,
+                marginBottom: 12,
+                display: 'flex',
+                alignItems: 'flex-start',
+                gap: 8,
+              }}
+            >
+              <Info size={15} style={{ flexShrink: 0, marginTop: 2 }} />
+              <div style={{ color: COLORS.text.primary, lineHeight: 1.45 }}>
+                Longer forecast horizons may require additional processing time, especially when a cached forecast is unavailable.
+              </div>
+            </div>
+          );
+        })()}
+
+        {futureError && (() => {
+          const lowerErr = String(futureError).toLowerCase();
+          const isUnsupportedFuture =
+            lowerErr.includes('future forecasting is not currently supported') ||
+            lowerErr.includes('future forecasting is not supported') ||
+            lowerErr.includes('restricted to horizon <=');
+          if (isUnsupportedFuture) {
+            const labelMap = {
+              naive: 'Naive',
+              seasonal_naive: 'Seasonal Naive',
+              arima: 'ARIMA',
+              sarima: 'SARIMA',
+              random_forest: 'Random Forest',
+              xgboost: 'XGBoost',
+              trend_xgboost: 'Trend XGBoost',
+              lstm: 'LSTM',
+              cnn_lstm: 'CNN-LSTM',
+              hybrid: 'Hybrid',
+            };
+            const modelLabel = labelMap[String(futureModel || '').toLowerCase()] || String(futureModel || '').toUpperCase().replace(/_/g, ' ');
+            const supportedList = (FUTURE_SUPPORTED_MODELS[domain] || []).map((k) => labelMap[k] || k).join(', ');
+            const isHorizonCap = lowerErr.includes('restricted to horizon <=');
+            return (
+              <div
+                role="status"
+                style={{
+                  background: `${COLORS.warning}15`,
+                  border: `1px solid ${COLORS.warning}44`,
+                  borderRadius: 10,
+                  padding: '12px 14px',
+                  color: COLORS.warning,
+                  fontSize: 13,
+                  marginBottom: 12,
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  gap: 8,
+                }}
+              >
+                <Info size={15} style={{ flexShrink: 0, marginTop: 2 }} />
+                <div>
+                  <div style={{ fontWeight: 700, marginBottom: 2 }}>
+                    Future Forecast Not Available
+                  </div>
+                  <div style={{ color: COLORS.text.primary, lineHeight: 1.45 }}>
+                    {isHorizonCap
+                      ? String(futureError).replace(/^HTTP\s+\d+\s+—\s+/i, '')
+                      : `Future forecasting is not supported for the selected ${modelLabel} model. Please select a supported forecasting model to generate future predictions.`}
+                  </div>
+                </div>
+              </div>
+            );
+          }
+          return (
+            <div style={{ background: `${COLORS.accent}18`, border: `1px solid ${COLORS.accent}44`, borderRadius: 10, padding: '12px 14px', color: COLORS.accent, fontSize: 13, marginBottom: 12 }}>
+              <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}><AlertCircle size={14} /><span>{futureError}</span></span>
+            </div>
+          );
+        })()}
+
+        {futureLoading && !futureData && (
+          <div style={{ fontSize: 12, color: COLORS.text.secondary, marginBottom: 12 }}>
+            Selected Model: <strong style={{ color: COLORS.text.primary, textTransform: 'capitalize' }}>{String(futureModel || '').replace(/_/g, ' ')}</strong>
+            {' · '}Forecast Horizon: <strong style={{ color: COLORS.text.primary }}>{futureHorizon} {domain === 'electricity' ? 'hours' : 'days'}</strong>
+            {' · '}Status: <strong style={{ color: THEME.semantic.warning }}>Running…</strong>
           </div>
         )}
 
         {futureData && (
           <div style={{ fontSize: 12, color: COLORS.text.secondary, marginBottom: 12 }}>
-            Horizon: <strong style={{ color: COLORS.text.primary }}>{futureData.horizon}</strong>
-            {' · '}Last historical: <strong style={{ color: COLORS.text.primary }}>{formatTimestamp(futureData.last_historical_timestamp)}</strong>
-            {' · '}Policy: <strong style={{ color: COLORS.text.primary }}>{futureData.exogenous_policy}</strong>
+            Forecast Horizon: <strong style={{ color: COLORS.text.primary }}>{futureData.horizon}</strong>
+            {' · '}Last Recorded Date: <strong style={{ color: COLORS.text.primary }}>{formatTimestamp(futureData.last_historical_timestamp)}</strong>
+            {' · '}Forecast Initialization: <strong style={{ color: COLORS.text.primary }}>{futureData.exogenous_policy}</strong>
             {futureData.artifact?.source && (
               <>
-                {' · '}Artifact: <strong style={{ color: COLORS.primary }}>{futureData.artifact.source}</strong>
+                {' · '}Model Status: <strong style={{ color: COLORS.primary }}>{formatFutureModelStatus(futureData.model || futureModel, futureData.artifact)}</strong>
               </>
             )}
           </div>
@@ -3049,7 +3467,9 @@ export default function ForecastDashboard({
               <div style={{ display: 'flex', gap: 16, alignItems: 'center', fontSize: 12 }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                   <div style={{ width: 14, height: 3, background: COLORS.primary, borderRadius: 2 }} />
-                  <span style={{ color: COLORS.text.secondary }}>Historical Actual (Last 30 obs)</span>
+                  <span style={{ color: COLORS.text.secondary }}>
+                    Historical Demand (Last {sliceFutureHistoricalTail(futureData?.historical_tail || [], futureData?.horizon ?? futureHorizon).length} obs)
+                  </span>
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                   <div style={{ width: 14, height: 3, background: COLORS.warning, borderRadius: 2 }} />
@@ -3058,7 +3478,7 @@ export default function ForecastDashboard({
               </div>
               {futureData?.last_historical_timestamp && (
                 <div style={{ fontSize: 11, color: COLORS.text.muted }}>
-                  Demarcation Boundary: <strong style={{ color: COLORS.text.secondary }}>{formatTimestamp(futureData.last_historical_timestamp)}</strong>
+                  Historical–Forecast Boundary: <strong style={{ color: COLORS.text.secondary }}>{formatTimestamp(futureData.last_historical_timestamp)}</strong>
                 </div>
               )}
             </div>
@@ -3069,7 +3489,7 @@ export default function ForecastDashboard({
                 <YAxis tick={{ fill: COLORS.text.muted, fontSize: 11 }} domain={['auto', 'auto']} />
                 <Tooltip
                   contentStyle={customTooltipStyle}
-                  formatter={(val, name) => [formatNumber(val), name === 'Historical Actual' ? 'Historical Actual' : 'Future Projected']}
+                  formatter={(val, name) => [formatNumber(val), name === 'Historical Demand' ? 'Historical Demand' : 'Future Projected']}
                 />
                 <Legend wrapperStyle={{ fontSize: 13, color: COLORS.text.secondary, paddingTop: 10 }} />
                 {futureData?.last_historical_timestamp && (
@@ -3089,7 +3509,7 @@ export default function ForecastDashboard({
                 <Line
                   type="monotone"
                   dataKey="actual"
-                  name="Historical Actual"
+                  name="Historical Demand"
                   stroke={COLORS.primary}
                   strokeWidth={2}
                   dot={{ r: 2 }}
