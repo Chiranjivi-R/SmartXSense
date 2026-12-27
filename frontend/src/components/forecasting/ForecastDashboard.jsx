@@ -30,6 +30,7 @@ import {
   FileText,
 } from 'lucide-react';
 import { THEME, STYLES } from '../../styles/theme';
+import XaiPanel from '../xai/XaiPanel';
 
 import {
   LineChart, Line, BarChart, Bar, Cell,
@@ -3121,130 +3122,29 @@ export default function ForecastDashboard({
           {/* ─── TAB 4: EXPLAINABILITY (XAI) ─── */}
       {workspaceSubView === "xai" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 24 }}>
-          {/* ─── 7. Explainable AI (Top Forecast Drivers) ─── */}
-      <div style={{ background: COLORS.bg.card, border: `1px solid ${COLORS.bg.border}`, borderRadius: 16, padding: 24 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16, flexWrap: 'wrap', gap: 10 }}>
-          <div>
-            <h3 style={{ fontSize: 16, fontWeight: 700, color: COLORS.text.primary, margin: 0 }}>
-              Top Forecast Drivers ({explainData?.is_native ? 'Model Feature Importance' : 'Explainable AI — SHAP'})
-            </h3>
-            <p style={{ fontSize: 12, color: COLORS.text.secondary, margin: '2px 0 0' }}>
-              {explainData?.is_native
-                ? 'Relative feature importance score (higher values indicate greater influence on predictions).'
-                : 'Mean |SHAP Value| — Higher values indicate features with greater influence on predictions.'}
-            </p>
-          </div>
-          {isExplainableModel && (
-            <button
-              onClick={() => fetchExplainability(
-                domain,
-                forecastData?.model || model,
-                getActiveFeaturesDir(),
-                geoFilters,
-                selectedLocation,
-                selectedDatasetId,
-              )}
-              disabled={explainLoading}
-              style={{
-                background: COLORS.bg.dark,
-                border: `1px solid ${COLORS.bg.border}`,
-                color: COLORS.primary,
-                borderRadius: 8,
-                padding: '6px 14px',
-                fontSize: 12,
-                fontWeight: 600,
-                cursor: explainLoading ? 'not-allowed' : 'pointer',
-              }}
-            >
-              {explainLoading ? 'Computing SHAP...' : (explainData?.is_native ? 'Compute Detailed SHAP' : 'Recompute SHAP')}
-            </button>
-          )}
-        </div>
-
-        {!isExplainableModel ? (
-          <div style={{ padding: '20px', background: COLORS.bg.dark, borderRadius: 12, border: `1px solid ${COLORS.bg.border}`, color: COLORS.text.secondary, fontSize: 13 }}>
-            Feature explainability via Tree SHAP is available for <span style={{ color: COLORS.primary, fontWeight: 700 }}>Random Forest</span>, <span style={{ color: COLORS.primary, fontWeight: 700 }}>XGBoost</span>, and <span style={{ color: COLORS.primary, fontWeight: 700 }}>Hybrid</span> ensemble models. Switch to one of these models to inspect top feature drivers.
-          </div>
-        ) : explainLoading ? (
-          <div style={{ height: 200, display: 'flex', alignItems: 'center', justifyContent: 'center', color: COLORS.text.secondary }}>
-            Computing SHAP values across evaluation dataset...
-          </div>
-        ) : explainError ? (
-          <div style={{ color: COLORS.accent, fontSize: 13 }}><span style={{ display: 'flex', alignItems: 'center', gap: 6 }}><AlertCircle size={14} /><span>{explainError}</span></span></div>
-        ) : explainData ? (() => {
-          const rawImp = explainData.feature_importance || explainData.global_feature_importance || explainData.local_attributions;
-          const listImp = explainData.features || explainData.feature_importances;
-
-          const featureImportances = rawImp
-            ? Object.entries(rawImp).map(([feature, importance]) => ({
-                feature: formatFeatureName(feature),
-                rawFeature: feature,
-                importance: Math.abs(Number(importance)),
-              })).sort((a, b) => b.importance - a.importance)
-            : (listImp || []).map((item) => ({
-                feature: formatFeatureName(item.feature),
-                rawFeature: item.feature,
-                importance: Math.abs(Number(item.importance)),
-              })).sort((a, b) => b.importance - a.importance);
-
-          if (featureImportances.length === 0) {
-            return (
-              <div style={{ padding: '20px 0', color: COLORS.text.muted, fontSize: 13 }}>
-                No feature importances returned for model {explainData.model}.
-              </div>
-            );
-          }
-
-          return (
-            <div>
-              <div style={{ fontSize: 13, color: COLORS.text.secondary, marginBottom: 12, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-                <span>
-                  Top feature drivers for model <span style={{ color: COLORS.primary, fontWeight: 700, textTransform: 'capitalize' }}>{explainData.model?.replace('_', ' ')}</span>:
-                </span>
-                {explainData.dataset_context && (
-                  <span style={{ fontSize: 11, fontFamily: "'Space Mono', monospace", color: COLORS.success, background: `${COLORS.success}18`, padding: '2px 8px', borderRadius: 6, border: `1px solid ${COLORS.success}44` }}>
-                    Verified Dataset: {explainData.dataset_context.dataset_id} (#{explainData.dataset_context.dataset_hash})
-                  </span>
-                )}
-              </div>
-
-              {explainData.natural_language_explanation && (
-                <div style={{ background: COLORS.bg.dark, border: `1px solid ${COLORS.primary}44`, borderRadius: 8, padding: '10px 14px', fontSize: 12, color: COLORS.text.primary, marginBottom: 16, lineHeight: 1.5 }}>
-                  <strong style={{ color: COLORS.primary }}>Natural Language Attribution:</strong> {explainData.natural_language_explanation}
-                </div>
-              )}
-
-              <ResponsiveContainer width="100%" height={Math.max(240, featureImportances.slice(0, 10).length * 32)}>
-                <BarChart
-                  layout="vertical"
-                  data={featureImportances.slice(0, 10)}
-                  margin={{ top: 5, right: 30, left: 140, bottom: 5 }}
-                >
-                  <CartesianGrid strokeDasharray="3 3" stroke={COLORS.bg.border} />
-                  <XAxis type="number" tick={{ fill: COLORS.text.muted, fontSize: 11 }} />
-                  <YAxis
-                    type="category"
-                    dataKey="feature"
-                    tick={{ fill: COLORS.text.primary, fontSize: 11 }}
-                    width={130}
-                  />
-                  <Tooltip contentStyle={customTooltipStyle} formatter={(val) => [formatNumber(val, 4), explainData?.is_native ? 'Importance' : 'Mean |SHAP|']} />
-                  <Bar dataKey="importance" fill={COLORS.primary} radius={[0, 4, 4, 0]}>
-                    {featureImportances.slice(0, 10).map((_, i) => (
-                      <Cell key={i} fill={i < 3 ? COLORS.primary : COLORS.secondary} />
-                    ))}
-                  </Bar>
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          );
-
-        })() : (
-          <div style={{ padding: '20px 0', color: COLORS.text.muted, fontSize: 13 }}>
-            Click "{isExplainableModel && domain === 'electricity' ? 'Compute Detailed SHAP' : 'Recompute SHAP'}" to view feature importance analysis.
-          </div>
-        )}
-      </div>
+          <XaiPanel
+            domain={domain}
+            model={forecastData?.model || model}
+            datasetId={selectedDatasetId}
+            datasetName={datasetsList.find((d) => d.dataset_id === selectedDatasetId)?.filename || selectedDatasetId}
+            datasetHash={forecastData?.dataset_context?.dataset_hash}
+            target={selectedTargetOverride || forecastData?.target || (domain === 'electricity' ? 'demand_mw' : 'sales')}
+            location={selectedLocation || undefined}
+            geoFilters={geoFilters}
+            featuresDir={getActiveFeaturesDir()}
+            semanticMappings={datasetProfile?.semantic_mappings || null}
+            metrics={forecastData?.metrics || null}
+            initialGlobalData={explainData}
+            autoLoad={false}
+            onDemandHint={
+              domain === 'electricity'
+                ? 'Click "Compute Detailed SHAP" above to run full Tree SHAP attribution on demand for Electricity.'
+                : 'Click "Compute SHAP Global" above or switch tabs to inspect local SHAP waterfalls, LIME, or SHAP vs LIME.'
+            }
+            title={`Top Forecast Drivers (${explainData?.is_native ? 'Model Feature Importance' : 'Explainable AI'})`}
+            onGlobalDataLoaded={(res) => setExplainData(res)}
+            accessToken={accessToken}
+          />
         </div>
       )}
         </div>

@@ -284,6 +284,7 @@ def call_ollama_api(
     timeout: int | None = None,
     num_predict: int | None = None,
     json_mode: bool = False,
+    disable_think: bool = False,
 ) -> str | None:
     """Call local Ollama Chat API with configurable timeout and optional structured JSON output."""
     req_timeout = timeout if timeout is not None else _get_config_int("OLLAMA_TIMEOUT_SECONDS", 20)
@@ -303,9 +304,9 @@ def call_ollama_api(
     }
     if json_mode:
         payload["format"] = "json"
-        if "qwen3" in str(model_name or "").lower():
-            # Prevent Qwen3 reasoning tokens from exhausting schema timeouts / empty JSON content.
-            payload["think"] = False
+    if (json_mode or disable_think) and "qwen3" in str(model_name or "").lower():
+        # Prevent Qwen3 reasoning tokens from exhausting timeouts / returning empty content.
+        payload["think"] = False
     try:
         resp = requests.post(url, json=payload, timeout=req_timeout)
         if resp.status_code == 400 and "think" in payload:
@@ -496,6 +497,414 @@ def build_structured_summary(context: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _strip_narrative_markdown(text: str) -> str:
+    """Ensure AI Narrative output is clean plain text without Markdown, asterisks, or emojis."""
+    import re
+    if not text:
+        return ""
+    cleaned = str(text)
+    cleaned = re.sub(r"^\s{0,3}#{1,6}\s*", "", cleaned, flags=re.MULTILINE)
+    cleaned = cleaned.replace("**", "").replace("__", "").replace("*", "").replace("`", "")
+    cleaned = re.sub(r"^\s*[-•]\s+", "", cleaned, flags=re.MULTILINE)
+    # Remove emoji/pictograph ranges while preserving normal punctuation and letters
+    cleaned = re.sub(
+        r"[\U0001F300-\U0001FAFF\U00002600-\U000027BF\U0001F000-\U0001F2FF]",
+        "",
+        cleaned,
+    )
+    cleaned = re.sub(r"\n{2,}", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
+def _describe_feature_plain(name: str) -> str:
+    """Translate recognizable technical feature names into concise plain English."""
+    import re
+    raw = str(name or "").strip()
+    # Strip LIME inequality bounds if present
+    base = re.sub(r"^-?\d+(?:\.\d+)?\s*(?:<=|>=|<|>|=)\s*", "", raw)
+    base = re.sub(r"\s*(?:<=|>=|<|>|!=|=)\s*-?\d+(?:\.\d+)?\s*$", "", base).strip()
+    lower = base.lower()
+
+    lag_match = re.match(r"^lag[_\s]?(\d+)$", lower)
+    if lag_match:
+        n = lag_match.group(1)
+        return f"the recorded value from {n} steps earlier"
+    roll_mean = re.match(r"^rolling[_\s]?mean[_\s]?(\d+)$", lower)
+    if roll_mean:
+        n = roll_mean.group(1)
+        return f"the moving average over the previous {n} steps"
+    roll_std = re.match(r"^rolling[_\s]?std[_\s]?(\d+)$", lower)
+    if roll_std:
+        n = roll_std.group(1)
+        return f"the recent variability over the previous {n} steps"
+    if lower in ("hour", "hour_of_day"):
+        return "the hour of the day"
+    if lower in ("day_of_week", "dayofweek", "weekday"):
+        return "the day of the week"
+    if lower in ("is_weekend", "weekend"):
+        return "whether the observation falls on a weekend"
+    if lower in ("month",):
+        return "the month of the year"
+    if lower in ("quarter",):
+        return "the quarter of the year"
+    if lower in ("day", "day_of_month"):
+        return "the day of the month"
+    if lower in ("year",):
+        return "the calendar year"
+    if "holiday" in lower:
+        return "holiday calendar timing"
+    if any(k in lower for k in ("temp", "temperature")):
+        return "temperature conditions"
+    if "humidity" in lower:
+        return "humidity levels"
+    if "wind" in lower:
+        return "wind speed conditions"
+    if "solar" in lower or "irradiance" in lower:
+        return "solar generation or irradiance levels"
+    if lower == "baseline_trend":
+        return "the long-term baseline trend"
+    if lower == "residual_ar_correction":
+        return "the short-term residual adjustment"
+    return ""
+
+
+def _build_xai_narrative_prompts(context: dict[str, Any]) -> tuple[str, str]:
+    domain = str(context.get("domain") or "retail").lower()
+    model_name = str(context.get("selected_model") or "model").replace("_", " ").strip()
+    target = str(context.get("target") or "target")
+    method = str(context.get("method") or "shap").upper()
+    explanation_type = str(context.get("explanation_type") or "global").lower()
+    view_mode = str(context.get("view_mode") or "individual").lower()
+    is_groups = view_mode == "groups"
+    is_local = explanation_type == "local"
+    forecast_trend = context.get("forecast_trend")
+    metrics = context.get("metrics") if isinstance(context.get("metrics"), dict) else {}
+    timestamp = context.get("timestamp")
+    actual_value = context.get("actual_value")
+    prediction = context.get("prediction")
+    base_value = context.get("base_value")
+    intercept = context.get("intercept")
+    features = context.get("shap_features") or []
+
+    unit_label = "feature groups" if is_groups else "individual features"
+    if is_local:
+        mode_instruction = (
+            f"This is a LOCAL {method} explanation for a single sample displayed as {unit_label}. "
+            + (
+                "Each entry is an aggregated group whose signed value is the sum of its member features' signed contributions. "
+                "State clearly which feature groups push the prediction higher and which push it lower for this sample. "
+                if is_groups
+                else "Strictly follow each feature's actual signed contribution: positive values push the prediction higher, "
+                     "negative values push the prediction lower, and near-zero values are neutral. "
+            )
+            + "Never infer direction from a feature's name or raw value."
+        )
+    else:
+        mode_instruction = (
+            f"This is a GLOBAL SHAP explanation displayed as {unit_label}, measuring overall influence magnitude across evaluated samples. "
+            + (
+                "Explain the strongest feature groups, their aggregated importance, and the relative role of each group (mentioning member features when provided). "
+                if is_groups
+                else "Explain the strongest individual features, their relative importance, and how the model relies on them overall. "
+            )
+            + "NEVER describe global importance as positive or negative, and NEVER claim any feature or group pushes predictions higher or lower."
+        )
+
+    sys_prompt = (
+        "You are an explainable AI assistant writing for students and everyday users. "
+        "Write a connected, natural plain-text explanation of 6 to 8 sentences in simple, clear English. "
+        "Strict formatting rules: plain text only. Do NOT use Markdown headings, # symbols, bold markers, "
+        "asterisks, bullet points, numbered lists, or emojis. Do NOT include recommendations, remedies, or precautions. "
+        "Avoid repeating the same phrase or explanation across sentences, and avoid generic statements that fit any dataset. "
+        "Follow this flow: "
+        "1) Briefly introduce the selected forecasting model and its forecast behavior only if forecast context is given. "
+        f"2) Explain the single most influential {'feature group' if is_groups else 'individual feature'} using its actual name and plain-language meaning when clear. "
+        f"3) Describe the other key {unit_label} and how they relate to the data. "
+        f"4) Explain how these {unit_label} work together in the model's predictions. "
+        "5) End with a brief overall interpretation. "
+        "Strict grounding rules: never invent forecast values, metrics, percentages, or causes. "
+        + mode_instruction
+    )
+
+    lines = [
+        f"Domain: {domain} | Target: {target}",
+        f"Model: {model_name} | Attribution Method: {method} | Scope: {explanation_type} | Display Mode: {view_mode}",
+    ]
+    if forecast_trend:
+        lines.append(f"Forecast behavior context: {forecast_trend}")
+    if metrics:
+        clean_metrics = {k: v for k, v in metrics.items() if isinstance(v, (int, float))}
+        if clean_metrics:
+            lines.append(f"Provided forecast metrics: {clean_metrics}")
+    if is_local:
+        if timestamp is not None:
+            lines.append(f"Selected sample timestamp: {timestamp}")
+        if prediction is not None:
+            lines.append(f"Model prediction for this sample: {prediction}")
+        if actual_value is not None:
+            lines.append(f"Actual target value for this sample: {actual_value}")
+        if base_value is not None:
+            lines.append(f"SHAP base value: {base_value}")
+        if intercept is not None:
+            lines.append(f"LIME intercept: {intercept}")
+
+    lines.append(f"Verified displayed {unit_label} (use ONLY these values):")
+    for idx, item in enumerate(features[:6], start=1):
+        fname = str(item.get("feature") or "")
+        members = item.get("member_features") or []
+        member_part = f" [members: {', '.join(str(m) for m in members[:4])}]" if is_groups and members else ""
+        desc = "" if is_groups else _describe_feature_plain(fname)
+        meaning_part = f" (meaning: {desc})" if desc else ""
+        share = item.get("share_pct")
+        share_part = f", relative share {float(share):.1f}%" if isinstance(share, (int, float)) else ""
+        if is_local:
+            val = float(item.get("contribution", item.get("importance", 0.0)))
+            direction = "pushes higher" if val > 1e-12 else ("pushes lower" if val < -1e-12 else "neutral")
+            lines.append(f"{idx}. {fname}{member_part}{meaning_part}: signed contribution {val:+.4f} ({direction}){share_part}")
+        else:
+            mag = abs(float(item.get("importance", 0.0)))
+            lines.append(f"{idx}. {fname}{member_part}{meaning_part}: mean |SHAP| {mag:.4f}{share_part}")
+
+    lines.append("Write exactly 6 to 8 connected plain-text sentences.")
+    return sys_prompt, "\n".join(lines)
+
+
+def generate_deterministic_xai_narrative(context: dict[str, Any]) -> str:
+    """Grounded 6-7 sentence plain-text fallback narrative for all 6 method/view combinations."""
+    model_name = str(context.get("selected_model") or "model").replace("_", " ").strip()
+    target = str(context.get("target") or "target")
+    domain = str(context.get("domain") or "forecasting").strip()
+    method = str(context.get("method") or "shap").upper()
+    is_local = str(context.get("explanation_type") or "global").lower() == "local"
+    is_groups = str(context.get("view_mode") or "individual").lower() == "groups"
+    forecast_trend = context.get("forecast_trend")
+    features = list(context.get("shap_features") or [])
+
+    if not features:
+        return f"No feature attribution values were provided for {model_name}."
+
+    def _label_phrase(item: dict[str, Any]) -> str:
+        name = str(item.get("feature") or "")
+        if is_groups:
+            members = [str(m) for m in (item.get("member_features") or [])[:3]]
+            return f"the {name} group (including {', '.join(members)})" if members else f"the {name} group"
+        desc = _describe_feature_plain(name)
+        return f"{name} ({desc})" if desc else name
+
+    sentences: list[str] = []
+
+    if is_local and is_groups:
+        ts = context.get("timestamp")
+        pred = context.get("prediction")
+        if ts and pred is not None:
+            sentences.append(f"This local {method} feature-group summary explains why the {model_name} model predicted {float(pred):.2f} for {target} at {ts}.")
+        elif ts:
+            sentences.append(f"This local {method} feature-group summary breaks down the {model_name} prediction for {target} at {ts}.")
+        else:
+            sentences.append(f"This local {method} feature-group summary shows how grouped inputs combined to form a single {domain} prediction for {target} using {model_name}.")
+
+        top = features[0]
+        top_val = float(top.get("contribution", top.get("importance", 0.0)))
+        top_dir = "higher" if top_val > 1e-12 else ("lower" if top_val < -1e-12 else "neutral")
+        sentences.append(
+            f"The strongest group effect comes from {_label_phrase(top)}, with an aggregated signed contribution of {top_val:+.4f} that pushes the prediction {top_dir}."
+            if abs(top_val) >= 1e-12
+            else f"The top-listed group is {_label_phrase(top)}, which sums to a near-zero net contribution of {top_val:+.4f}."
+        )
+        pos_groups = [f for f in features[1:] if float(f.get("contribution", f.get("importance", 0.0))) > 1e-12]
+        neg_groups = [f for f in features[1:] if float(f.get("contribution", f.get("importance", 0.0))) < -1e-12]
+        if pos_groups:
+            names = ", ".join(f"{f['feature']} ({float(f.get('contribution', f.get('importance', 0.0))):+.4f})" for f in pos_groups[:2])
+            sentences.append(f"Upward pressure also appears from {names}, adding to the sample estimate when member effects are summed.")
+        if neg_groups:
+            names = ", ".join(f"{f['feature']} ({float(f.get('contribution', f.get('importance', 0.0))):+.4f})" for f in neg_groups[:2])
+            sentences.append(f"In contrast, {names} pulls the prediction downward relative to the baseline.")
+        sentences.append(
+            f"Because each group aggregates actual signed {method} values, opposing individual signals within a category partially offset one another before showing the net effect."
+        )
+        sentences.append(
+            f"Overall, the {model_name} estimate reflects how these distinct categories balance each other for this specific timestamp."
+        )
+    elif is_local:
+        ts = context.get("timestamp")
+        pred = context.get("prediction")
+        if ts and pred is not None:
+            sentences.append(f"This local {method} explanation examines why the {model_name} model predicted {float(pred):.2f} for {target} at {ts}.")
+        elif ts:
+            sentences.append(f"This local {method} explanation breaks down the {model_name} prediction for {target} at {ts}.")
+        else:
+            sentences.append(f"This local {method} explanation breaks down how the {model_name} model formed a single {domain} prediction for {target}.")
+
+        top = features[0]
+        top_val = float(top.get("contribution", top.get("importance", 0.0)))
+        top_dir = "higher" if top_val > 1e-12 else ("lower" if top_val < -1e-12 else "very little")
+        if abs(top_val) < 1e-12:
+            sentences.append(f"The top listed input is {_label_phrase(top)}, which has a near-zero contribution of {top_val:+.4f} for this sample.")
+        else:
+            sentences.append(f"The largest single effect comes from {_label_phrase(top)}, which pushes the prediction {top_dir} with a signed contribution of {top_val:+.4f}.")
+
+        pos_others = [f for f in features[1:5] if float(f.get("contribution", f.get("importance", 0.0))) > 1e-12]
+        neg_others = [f for f in features[1:5] if float(f.get("contribution", f.get("importance", 0.0))) < -1e-12]
+        if pos_others:
+            names = ", ".join(f"{f['feature']} ({float(f.get('contribution', f.get('importance', 0.0))):+.4f})" for f in pos_others[:2])
+            sentences.append(f"Additional upward pressure comes from {names}, adding to the estimate for this observation.")
+        if neg_others:
+            names = ", ".join(f"{f['feature']} ({float(f.get('contribution', f.get('importance', 0.0))):+.4f})" for f in neg_others[:2])
+            sentences.append(f"On the other side, {names} pulls the prediction downward relative to the baseline.")
+        if not pos_others and not neg_others and len(features) > 1:
+            others = ", ".join(str(f["feature"]) for f in features[1:3])
+            sentences.append(f"The remaining listed features, including {others}, show smaller local adjustments on this sample.")
+
+        sentences.append(
+            f"Together, these signed {method} adjustments balance upward and downward forces around the model baseline rather than relying on one input alone."
+        )
+        sentences.append(
+            f"Overall, the {model_name} estimate reflects the specific combination of conditions captured at this validation timestamp, and the signs indicate actual directional impact strictly for this sample."
+        )
+    elif is_groups:
+        if forecast_trend:
+            sentences.append(f"The {model_name} model generates {domain} forecasts for {target}, with recent predicted behavior described as {forecast_trend}.")
+        else:
+            sentences.append(f"The {model_name} model analyzes {domain} patterns to forecast {target}, and this global SHAP group view summarizes which feature categories matter most overall.")
+        top = features[0]
+        top_mag = abs(float(top.get("importance", 0.0)))
+        top_share = top.get("share_pct")
+        share_clause = f", representing {float(top_share):.1f}% of the displayed group attribution" if isinstance(top_share, (int, float)) else ""
+        sentences.append(f"The leading category is {_label_phrase(top)}, with an aggregated importance of {top_mag:.4f}{share_clause}.")
+        if len(features) >= 2:
+            second = features[1]
+            s_share = f" ({float(second['share_pct']):.1f}%)" if isinstance(second.get("share_pct"), (int, float)) else ""
+            if len(features) >= 3:
+                third = features[2]
+                t_share = f" ({float(third['share_pct']):.1f}%)" if isinstance(third.get("share_pct"), (int, float)) else ""
+                sentences.append(f"Next in relative importance are {_label_phrase(second)}{s_share} and {_label_phrase(third)}{t_share}.")
+            else:
+                sentences.append(f"The next most important category is {_label_phrase(second)}{s_share}.")
+        if len(features) > 3:
+            rest = ", ".join(str(f["feature"]) for f in features[3:6])
+            sentences.append(f"Smaller categories such as {rest} provide additional supporting context in the aggregated ranking.")
+        sentences.append(
+            "Because global SHAP sums absolute magnitudes across evaluated samples, these group scores measure relative reliance only rather than positive or negative direction."
+        )
+        sentences.append(
+            f"Overall, the grouped view shows which broad signal families {model_name} depends on most consistently across the evaluated {domain} records."
+        )
+    else:
+        if forecast_trend:
+            sentences.append(f"The {model_name} model generates {domain} forecasts for {target}, with recent predicted behavior described as {forecast_trend}.")
+        else:
+            sentences.append(f"The {model_name} model analyzes {domain} patterns to forecast {target}, and global SHAP summarizes which inputs matter most overall across evaluated samples.")
+        top = features[0]
+        top_mag = abs(float(top.get("importance", 0.0)))
+        top_share = top.get("share_pct")
+        share_clause = f", accounting for {float(top_share):.1f}% of total displayed attribution" if isinstance(top_share, (int, float)) else ""
+        sentences.append(f"The most influential feature is {_label_phrase(top)}, which carries a mean absolute SHAP value of {top_mag:.4f}{share_clause}.")
+        if len(features) >= 3:
+            second = features[1]
+            third = features[2]
+            s_share = f" ({float(second['share_pct']):.1f}%)" if isinstance(second.get("share_pct"), (int, float)) else ""
+            t_share = f" ({float(third['share_pct']):.1f}%)" if isinstance(third.get("share_pct"), (int, float)) else ""
+            sentences.append(f"Following that primary driver, {_label_phrase(second)}{s_share} and {_label_phrase(third)}{t_share} rank next in overall influence.")
+        elif len(features) == 2:
+            second = features[1]
+            s_share = f" ({float(second['share_pct']):.1f}%)" if isinstance(second.get("share_pct"), (int, float)) else ""
+            sentences.append(f"The next most influential input is {_label_phrase(second)}{s_share}.")
+
+        if len(features) > 3:
+            rest = ", ".join(str(f["feature"]) for f in features[3:6])
+            sentences.append(f"Secondary signals such as {rest} contribute smaller but measurable shares of overall feature influence.")
+        sentences.append(
+            "Global SHAP reports magnitude only, so these scores measure how strongly the model depends on each input without indicating whether it moves values up or down."
+        )
+        sentences.append(
+            f"Collectively, the top features shape how {model_name} separates regular patterns from short-term variation across the validation period."
+        )
+        sentences.append(
+            f"Overall, the ranking shows which signals drive {model_name} forecasts most consistently across the evaluated {domain} records."
+        )
+
+    return _strip_narrative_markdown(" ".join(sentences))
+
+
+def generate_xai_narrative(context: dict[str, Any]) -> dict[str, Any]:
+    """Generate a concise 6-8 sentence plain-text XAI narrative using Groq -> Ollama -> deterministic fallback."""
+    dataset_id = context.get("dataset_id", "default_dataset")
+    dataset_hash = context.get("dataset_hash", "default_hash")
+
+    groq_key = _get_config_var("GROQ_API_KEY")
+    groq_model = _get_config_var("GROQ_MODEL", "openai/gpt-oss-120b")
+    groq_timeout = _get_config_int("GROQ_TIMEOUT_SECONDS", 12)
+    ollama_url = _get_config_var("OLLAMA_BASE_URL", "http://localhost:11434")
+    ollama_model = _get_config_var("OLLAMA_MODEL", "qwen3:8b")
+    ollama_timeout = _get_config_int("OLLAMA_TIMEOUT_SECONDS", 20)
+    max_tokens = _get_config_int("LLM_EXPLANATION_MAX_TOKENS", 450, minimum=128)
+
+    sys_prompt, user_prompt = _build_xai_narrative_prompts(context)
+    fallback_reasons: list[str] = []
+
+    if groq_key and groq_key.strip():
+        groq_text = call_groq_api(
+            groq_key.strip(),
+            groq_model,
+            sys_prompt,
+            user_prompt,
+            timeout=groq_timeout,
+            max_tokens=max_tokens,
+        )
+        if groq_text:
+            return {
+                "provider": "groq",
+                "model": groq_model,
+                "fallback_used": False,
+                "fallback_reason": None,
+                "explanation": _strip_narrative_markdown(groq_text),
+                "status": "success",
+                "dataset_id": dataset_id,
+                "dataset_hash": dataset_hash,
+            }
+        fallback_reasons.append("groq_unavailable_or_rate_limited")
+    else:
+        fallback_reasons.append("groq_api_key_missing")
+
+    if check_ollama_model_available(ollama_url, ollama_model):
+        ollama_text = call_ollama_api(
+            ollama_url,
+            ollama_model,
+            sys_prompt,
+            user_prompt,
+            timeout=ollama_timeout,
+            num_predict=max_tokens,
+            disable_think=True,
+        )
+        if ollama_text:
+            return {
+                "provider": "ollama",
+                "model": ollama_model,
+                "fallback_used": True,
+                "fallback_reason": "; ".join(fallback_reasons),
+                "explanation": _strip_narrative_markdown(ollama_text),
+                "status": "success",
+                "dataset_id": dataset_id,
+                "dataset_hash": dataset_hash,
+            }
+        fallback_reasons.append("ollama_failed_or_timed_out")
+    else:
+        fallback_reasons.append("ollama_unavailable")
+
+    logger.info("Using deterministic XAI narrative fallback for dataset_id=%s (%s)", dataset_id, "; ".join(fallback_reasons))
+    return {
+        "provider": "deterministic",
+        "model": None,
+        "fallback_used": True,
+        "fallback_reason": "; ".join(fallback_reasons),
+        "explanation": generate_deterministic_xai_narrative(context),
+        "status": "fallback",
+        "dataset_id": dataset_id,
+        "dataset_hash": dataset_hash,
+    }
+
+
 def generate_explanation(context: dict[str, Any]) -> dict[str, Any]:
     """Central routing function for LLM explanation generation.
     
@@ -550,6 +959,7 @@ def generate_explanation(context: dict[str, Any]) -> dict[str, Any]:
             user_prompt,
             timeout=ollama_timeout,
             num_predict=max_tokens,
+            disable_think=True,
         )
         if ollama_text:
             return {

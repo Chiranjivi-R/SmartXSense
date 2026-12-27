@@ -1,79 +1,94 @@
-// SmartXSense: Explainability (XAI) Page
-// Refactored with minimalist SaaS styling, Lucide icons, and unified design tokens.
+// SmartXSense: Standalone Explainability (XAI) Workspace
+// Reuses existing dataset registry, model options, and shared XaiPanel.
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
-  BarChart, Bar, Cell, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
-} from 'recharts';
-import { Sparkles, Layers, Cpu, HelpCircle, AlertCircle } from 'lucide-react';
-import { explainForecast, DOMAIN_FEATURE_ARTIFACTS } from '../../services/mlApi';
+  DOMAIN_FEATURE_ARTIFACTS,
+  fetchDatasets,
+  profileDataset,
+} from '../../services/mlApi';
 import { THEME, STYLES } from '../../styles/theme';
+import XaiPanel from './XaiPanel';
 
-const formatFeature = (name) => String(name || '')
-  .replace(/_/g, ' ')
-  .replace(/\b\w/g, (c) => c.toUpperCase());
+const DEMO_FALLBACK_DATASETS = {
+  retail: [
+    {
+      dataset_id: 'demo_retail',
+      filename: 'Retail Sales Demo',
+      domain: 'retail',
+      features_dir: DOMAIN_FEATURE_ARTIFACTS.retail,
+      file_available: true,
+    },
+  ],
+  electricity: [
+    {
+      dataset_id: 'demo_electricity',
+      filename: 'Electricity Load Demo',
+      domain: 'electricity',
+      features_dir: DOMAIN_FEATURE_ARTIFACTS.electricity,
+      file_available: true,
+    },
+  ],
+};
 
 export default function ExplainabilityPage() {
   const [domain, setDomain] = useState('retail');
+  const [datasets, setDatasets] = useState(DEMO_FALLBACK_DATASETS.retail);
+  const [datasetId, setDatasetId] = useState('demo_retail');
   const [model, setModel] = useState('random_forest');
-  const [method, setMethod] = useState('shap');
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState(null);
-  const [data, setData] = useState(null);
+  const [semanticMappings, setSemanticMappings] = useState(null);
+  const [target, setTarget] = useState(null);
 
-  const runExplain = async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await explainForecast({
-        domain,
-        model,
-        featuresDir: DOMAIN_FEATURE_ARTIFACTS[domain],
-        explanationType: method === 'lime' ? 'local' : 'global',
-        method,
-      });
-      setData(res);
-    } catch (err) {
-      setError(err.message || 'Explainability request failed.');
-      setData(null);
-    } finally {
-      setLoading(false);
-    }
-  };
+  // Load available datasets for selected domain (gracefully falls back to demo datasets)
+  useEffect(() => {
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const res = await fetchDatasets({ domain });
+        const rawList = Array.isArray(res?.datasets) ? res.datasets : [];
+        const available = rawList.filter((d) => d.file_available !== false);
+        const finalList = available.length > 0 ? available : DEMO_FALLBACK_DATASETS[domain];
+        if (!cancelled) {
+          setDatasets(finalList);
+          setDatasetId(finalList[0]?.dataset_id || `demo_${domain}`);
+        }
+      } catch {
+        if (!cancelled) {
+          const fallback = DEMO_FALLBACK_DATASETS[domain];
+          setDatasets(fallback);
+          setDatasetId(fallback[0].dataset_id);
+        }
+      }
+    };
+    load();
+    return () => { cancelled = true; };
+  }, [domain]);
 
-  const importances = (() => {
-    if (!data) return [];
-    if (Array.isArray(data.features)) {
-      return data.features.map((item) => ({
-        feature: formatFeature(item.feature || item.name),
-        importance: Math.abs(Number(item.importance ?? item.shap_value ?? item.value ?? 0)),
-      }));
-    }
-    if (data.feature_importance) {
-      return Object.entries(data.feature_importance).map(([feature, importance]) => ({
-        feature: formatFeature(feature),
-        importance: Math.abs(Number(importance)),
-      }));
-    }
-    if (Array.isArray(data.feature_importances)) {
-      return data.feature_importances.map((item) => ({
-        feature: formatFeature(item.feature),
-        importance: Math.abs(Number(item.importance)),
-      }));
-    }
-    if (Array.isArray(data.feature_attributions)) {
-      return data.feature_attributions.map((item) => ({
-        feature: formatFeature(item.rule || item.feature),
-        importance: Math.abs(Number(item.weight ?? item.importance)),
-      }));
-    }
-    return [];
-  })();
+  // Fetch Phase B/C semantic mappings for Feature Groups classification
+  useEffect(() => {
+    let cancelled = false;
+    if (!datasetId) return undefined;
+    const loadProfile = async () => {
+      try {
+        const prof = await profileDataset({ datasetId, domain });
+        if (!cancelled) {
+          setSemanticMappings(prof?.semantic_mappings || null);
+          setTarget(prof?.detected_target_column || prof?.target || (domain === 'electricity' ? 'demand_mw' : 'sales'));
+        }
+      } catch {
+        if (!cancelled) {
+          setSemanticMappings(null);
+          setTarget(domain === 'electricity' ? 'demand_mw' : 'sales');
+        }
+      }
+    };
+    loadProfile();
+    return () => { cancelled = true; };
+  }, [datasetId, domain]);
 
-  const top = importances.slice(0, 12);
-  const explanationSummary = top.length
-    ? `${top[0].feature} exhibited the strongest model influence${top.length > 1 ? `, followed by ${top.slice(1, 3).map((item) => item.feature).join(' and ')}` : ''}. These attributes show the highest statistical importance for this ${method.toUpperCase()} attribution.`
-    : null;
+  const activeDs = datasets.find((d) => d.dataset_id === datasetId) || datasets[0];
+  const isDemo = !activeDs || activeDs.dataset_id.startsWith('demo_');
+  const activeFeaturesDir = activeDs?.features_dir || (isDemo ? DOMAIN_FEATURE_ARTIFACTS[domain] : undefined);
 
   return (
     <div style={{ fontFamily: THEME.font.sans }}>
@@ -83,23 +98,27 @@ export default function ExplainabilityPage() {
           <h1 style={{ margin: 0, fontSize: 22, fontWeight: 700, color: THEME.text.primary, letterSpacing: '-0.02em' }}>
             Model Explainability &amp; Attribution
           </h1>
-          <span style={STYLES.badge('info')}>XAI Pipeline</span>
+          <span style={STYLES.badge('info')}>XAI Workspace</span>
         </div>
         <p style={{ margin: '4px 0 0', fontSize: 13, color: THEME.text.secondary }}>
-          Global SHAP summary distributions and local LIME approximations computed directly from live model artifacts.
+          Inspect global SHAP importance, local SHAP waterfalls, LIME surrogate approximations, side-by-side comparisons, and grounded AI explanations.
         </p>
       </div>
 
       {/* Control Configuration Card */}
       <div style={{ ...STYLES.card, marginBottom: 20 }}>
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 14 }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 14 }}>
           <div>
             <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: THEME.text.muted, marginBottom: 6, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
               Domain
             </label>
             <select
               value={domain}
-              onChange={(e) => setDomain(e.target.value)}
+              onChange={(e) => {
+                const nextDomain = e.target.value;
+                setDomain(nextDomain);
+                setSemanticMappings(null);
+              }}
               style={{ width: '100%', ...STYLES.select }}
             >
               <option value="retail">Retail Demand</option>
@@ -109,7 +128,24 @@ export default function ExplainabilityPage() {
 
           <div>
             <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: THEME.text.muted, marginBottom: 6, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-              Model Architecture
+              Dataset
+            </label>
+            <select
+              value={datasetId}
+              onChange={(e) => setDatasetId(e.target.value)}
+              style={{ width: '100%', ...STYLES.select }}
+            >
+              {datasets.map((d) => (
+                <option key={d.dataset_id} value={d.dataset_id}>
+                  {d.filename || d.dataset_name || d.dataset_id}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: THEME.text.muted, marginBottom: 6, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+              Model
             </label>
             <select
               value={model}
@@ -118,92 +154,31 @@ export default function ExplainabilityPage() {
             >
               <option value="random_forest">Random Forest</option>
               <option value="xgboost">XGBoost</option>
-              <option value="lstm">LSTM (Neural)</option>
+              {domain === 'electricity' && <option value="trend_xgboost">Trend XGBoost</option>}
               <option value="hybrid">Hybrid (Ensemble)</option>
+              <option value="lstm">LSTM (Neural)</option>
+              <option value="cnn_lstm">CNN-LSTM (Neural)</option>
             </select>
-          </div>
-
-          <div>
-            <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: THEME.text.muted, marginBottom: 6, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-              Attribution Method
-            </label>
-            <select
-              value={method}
-              onChange={(e) => setMethod(e.target.value)}
-              style={{ width: '100%', ...STYLES.select }}
-            >
-              <option value="shap">SHAP (Global distribution)</option>
-              <option value="lime">LIME (Local sample)</option>
-            </select>
-          </div>
-
-          <div style={{ display: 'flex', alignItems: 'flex-end' }}>
-            <button
-              type="button"
-              onClick={runExplain}
-              disabled={loading}
-              style={{ width: '100%', ...STYLES.btnPrimary, justifyContent: 'center', padding: '10px 16px' }}
-            >
-              <Sparkles size={14} />
-              <span>{loading ? 'Computing Attribution...' : 'Generate Attribution'}</span>
-            </button>
           </div>
         </div>
       </div>
 
-      {error && (
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10, background: THEME.semantic.dangerBg, border: `1px solid ${THEME.semantic.dangerBorder}`, borderRadius: THEME.radius.md, padding: 14, color: THEME.semantic.danger, marginBottom: 20 }}>
-          <AlertCircle size={18} style={{ flexShrink: 0 }} />
-          <span style={{ fontSize: 13 }}>{error}</span>
-        </div>
-      )}
-
-      {!data && !loading && !error && (
-        <div style={{ ...STYLES.cardSubtle, textAlign: 'center', padding: '36px 20px', color: THEME.text.muted, fontSize: 13 }}>
-          Select domain, model family, and attribution method above to compute live feature importance from model artifacts.
-        </div>
-      )}
-
-      {data && (
-        <div style={STYLES.card}>
-          {/* Metadata badges row */}
-          <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'center', paddingBottom: 16, borderBottom: `1px solid ${THEME.bg.borderSubtle}`, marginBottom: 20, fontSize: 12 }}>
-            <span style={{ color: THEME.text.muted }}>Model: <strong style={{ color: THEME.text.primary, textTransform: 'capitalize' }}>{String(data.model || model).replace(/_/g, ' ')}</strong></span>
-            <span style={{ color: THEME.text.muted }}>Method: <strong style={{ color: THEME.text.primary, textTransform: 'uppercase' }}>{data.method || method}</strong></span>
-            <span style={{ color: THEME.text.muted }}>Scope: <strong style={{ color: THEME.text.primary, textTransform: 'capitalize' }}>{data.explanation_type || (method === 'lime' ? 'local' : 'global')}</strong></span>
-            <span style={{ color: THEME.text.muted }}>Domain: <strong style={{ color: THEME.text.primary, textTransform: 'capitalize' }}>{data.domain || domain}</strong></span>
-          </div>
-
-          {top.length === 0 ? (
-            <div style={{ color: THEME.text.muted, fontSize: 13, padding: '24px 0', textAlign: 'center' }}>
-              No feature importances returned for this configuration.
-            </div>
-          ) : (
-            <ResponsiveContainer width="100%" height={Math.max(280, top.length * 30)}>
-              <BarChart layout="vertical" data={top} margin={{ top: 8, right: 20, left: 130, bottom: 8 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke={THEME.bg.borderSubtle} horizontal={false} />
-                <XAxis type="number" tick={{ fill: THEME.text.muted, fontSize: 11 }} />
-                <YAxis type="category" dataKey="feature" width={120} tick={{ fill: THEME.text.primary, fontSize: 11 }} />
-                <Tooltip contentStyle={STYLES.chartTooltip} />
-                <Bar dataKey="importance" name={method === 'lime' ? 'Local attribution' : 'Mean |SHAP|'} radius={[0, 4, 4, 0]}>
-                  {top.map((_, i) => (
-                    <Cell key={i} fill={i < 3 ? THEME.accent.primaryLight : THEME.accent.primary} />
-                  ))}
-                </Bar>
-              </BarChart>
-            </ResponsiveContainer>
-          )}
-
-          {explanationSummary && (
-            <div style={{ marginTop: 20, padding: 14, borderRadius: THEME.radius.md, background: THEME.bg.surfaceSubtle, border: `1px solid ${THEME.bg.borderSubtle}`, fontSize: 13, lineHeight: 1.6 }}>
-              <div style={{ fontWeight: 600, color: THEME.accent.primaryLight, fontSize: 11, letterSpacing: '0.04em', textTransform: 'uppercase', marginBottom: 4 }}>
-                Attribution Narrative
-              </div>
-              <div style={{ color: THEME.text.primary }}>{explanationSummary}</div>
-            </div>
-          )}
-        </div>
-      )}
+      {/* Shared Explainability Panel */}
+      <XaiPanel
+        domain={domain}
+        model={model}
+        datasetId={activeDs?.dataset_id || `demo_${domain}`}
+        datasetName={activeDs?.filename || activeDs?.dataset_name || `demo_${domain}`}
+        datasetHash={activeDs?.content_hash}
+        target={target || (domain === 'electricity' ? 'demand_mw' : 'sales')}
+        featuresDir={activeFeaturesDir}
+        semanticMappings={semanticMappings}
+        autoLoad={domain !== 'electricity'}
+        onDemandHint={domain === 'electricity'
+          ? 'Electricity explainability runs on demand to keep navigation fast. Click Compute SHAP Global or choose another attribution method above.'
+          : undefined}
+        title="Attribution & AI Explanation"
+      />
     </div>
   );
 }

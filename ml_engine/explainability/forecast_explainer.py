@@ -22,35 +22,95 @@ class ExplainabilityError(ValueError):
 SUPPORTED_EXPLAINABLE_MODELS = ("random_forest", "xgboost", "trend_xgboost", "lstm", "cnn_lstm", "hybrid")
 
 
+def _extract_local_features(res: dict[str, Any]) -> list[dict[str, Any]]:
+    """Normalize local attribution dicts/lists while preserving signed values."""
+    features = res.get("features")
+    if isinstance(features, list) and features:
+        return features
+
+    shap_contribs = res.get("shap_contributions")
+    if isinstance(shap_contribs, dict) and shap_contribs:
+        sorted_items = sorted(shap_contribs.items(), key=lambda x: abs(float(x[1])), reverse=True)
+        return [
+            {"feature": k, "importance": round(float(v), 4), "contribution": round(float(v), 4)}
+            for k, v in sorted_items
+        ]
+
+    lime_attrs = res.get("feature_attributions")
+    if isinstance(lime_attrs, list) and lime_attrs:
+        sorted_attrs = sorted(lime_attrs, key=lambda x: abs(float(x.get("weight", 0.0))), reverse=True)
+        return [
+            {
+                "feature": str(item.get("rule") or item.get("feature") or ""),
+                "importance": round(float(item.get("weight", 0.0)), 4),
+                "contribution": round(float(item.get("weight", 0.0)), 4),
+            }
+            for item in sorted_attrs
+        ]
+
+    return []
+
+
+def _extract_sample_timestamp(eval_df: pd.DataFrame, sample_index: int) -> str | None:
+    if eval_df is None or eval_df.empty or sample_index < 0 or sample_index >= len(eval_df):
+        return None
+    row = eval_df.iloc[sample_index]
+    if "timestamp" in eval_df.columns and pd.notna(row["timestamp"]):
+        return str(row["timestamp"])
+    return None
+
+
 def generate_natural_language_explanation(top_features: list[dict[str, Any]], model_name: str, is_local: bool = False) -> str:
-    """Generate human-readable natural language text explaining model predictions based on feature attributions."""
+    """Generate concise, grounded natural language text from actual feature attributions.
+
+    - Global explanations describe overall feature influence (mean |SHAP| magnitude)
+      across evaluated samples without claiming positive/negative direction.
+    - Local explanations describe upward or downward pushes based strictly on
+      actual signed attribution values.
+    """
+    pretty_model = str(model_name or "model").replace("_", " ").strip()
     if not top_features:
-        return f"Model '{model_name}' predictions are driven by historical target trends."
+        return f"No feature attribution values were returned for {pretty_model}."
 
-    narratives: list[str] = []
-    for item in top_features[:3]:
-        feat = item.get("feature") or item.get("name")
-        val = item.get("importance") or item.get("shap_value") or item.get("value", 0)
+    def _clean_label(item: dict[str, Any]) -> str:
+        raw = item.get("feature") or item.get("name") or ""
+        return str(raw).strip()
 
-        feat_str = str(feat)
-        feat_clean = feat_str.replace("_", " ")
-
-        if "lag 7" in feat_clean or "lag_7" in feat_str:
-            narratives.append(f"'{feat}' has a strong positive contribution because recent weekly demand signals strongly influence future targets.")
-        elif "lag 1" in feat_clean or "lag_1" in feat_str:
-            narratives.append(f"'{feat}' provides immediate short-term momentum from the previous observation.")
-        elif "rolling" in feat_clean:
-            narratives.append(f"'{feat}' impacts forecasts by capturing local moving average and volatility trends.")
-        elif "discount" in feat_clean or "price" in feat_clean:
-            narratives.append(f"'{feat}' provides promotional pricing elasticity signals to the model.")
-        elif "temperature" in feat_clean or "cpi" in feat_clean or "weather" in feat_clean:
-            narratives.append(f"'{feat}' supplies environmental/macroeconomic context.")
+    if not is_local:
+        top_names = [_clean_label(item) for item in top_features[:3] if _clean_label(item)]
+        if not top_names:
+            return f"Global SHAP measures overall feature influence for {pretty_model} across evaluated samples."
+        if len(top_names) == 1:
+            drivers_str = top_names[0]
+        elif len(top_names) == 2:
+            drivers_str = f"{top_names[0]} and {top_names[1]}"
         else:
-            impact_dir = "positive" if float(val) >= 0 else "negative"
-            narratives.append(f"'{feat}' plays an important predictive role with a {impact_dir} contribution.")
+            drivers_str = f"{top_names[0]}, {top_names[1]}, and {top_names[2]}"
+        return (
+            f"Global SHAP for {pretty_model} measures overall feature influence across evaluated samples "
+            f"(magnitude only, not direction). Most influential features: {drivers_str}."
+        )
 
-    scope_str = "local single-sample prediction" if is_local else "global model behavior"
-    return f"Human-readable explanation for {scope_str} ({model_name}): " + " ".join(narratives)
+    parts: list[str] = []
+    for item in top_features[:3]:
+        feat = _clean_label(item)
+        if not feat:
+            continue
+        raw_val = item.get("contribution", item.get("shap_value", item.get("weight", item.get("importance", 0))))
+        try:
+            num_val = float(raw_val)
+        except (TypeError, ValueError):
+            num_val = 0.0
+        if abs(num_val) < 1e-12:
+            parts.append(f"{feat} has near-zero impact")
+        elif num_val > 0:
+            parts.append(f"{feat} pushes the prediction higher")
+        else:
+            parts.append(f"{feat} pushes the prediction lower")
+
+    if not parts:
+        return f"Local attribution for {pretty_model} did not return directional drivers for this sample."
+    return f"For this prediction ({pretty_model}), " + "; ".join(parts) + "."
 
 
 class ForecastExplainer:
@@ -164,12 +224,22 @@ class ForecastExplainer:
     ) -> dict[str, Any]:
         """Generate local sample attribution explanation."""
         method_clean = method.lower().strip()
+        if method_clean == "lime" and self.model_name not in ("random_forest", "xgboost", "trend_xgboost"):
+            raise ExplainabilityError(
+                f"LIME local explanation is not supported for model '{self.model_name}'. "
+                "Supported models for LIME: ['random_forest', 'xgboost', 'trend_xgboost']."
+            )
+
         if method_clean == "shap" and self.shap_explainer is not None:
             try:
                 res = self.shap_explainer.explain_local(eval_df, sample_index=sample_index)
                 res["model"] = self.model_name
                 res["explanation_status"] = "success"
-                features_list = res.get("features", [])
+                features_list = _extract_local_features(res)
+                res["features"] = features_list
+                ts_val = _extract_sample_timestamp(eval_df, sample_index)
+                if ts_val is not None:
+                    res["timestamp"] = ts_val
                 res["natural_language_explanation"] = generate_natural_language_explanation(features_list, self.model_name, is_local=True)
                 return res
             except Exception:
@@ -185,28 +255,42 @@ class ForecastExplainer:
                 for c, exp in self.component_explainers.items():
                     c_res = exp.explain_local(eval_df, sample_index=sample_index)
                     w = norm_weights[c]
-                    for item in c_res.get("features", []):
-                        fname = item["feature"]
-                        combined_attributions[fname] = combined_attributions.get(fname, 0.0) + w * float(item["importance"])
+                    c_contribs = c_res.get("shap_contributions")
+                    if isinstance(c_contribs, dict) and c_contribs:
+                        for fname, fval in c_contribs.items():
+                            combined_attributions[fname] = combined_attributions.get(fname, 0.0) + w * float(fval)
+                    else:
+                        for item in c_res.get("features", []):
+                            fname = item["feature"]
+                            combined_attributions[fname] = combined_attributions.get(fname, 0.0) + w * float(item["importance"])
 
-                sorted_items = sorted(combined_attributions.items(), key=lambda x: x[1], reverse=True)
-                features_list = [{"feature": k, "importance": round(v, 4)} for k, v in sorted_items]
+                sorted_items = sorted(combined_attributions.items(), key=lambda x: abs(x[1]), reverse=True)
+                features_list = [{"feature": k, "importance": round(v, 4), "contribution": round(v, 4)} for k, v in sorted_items]
                 local_attributions = {k: round(v, 4) for k, v in sorted_items}
                 weights_str = " + ".join(f"{c.replace('_', ' ')} ({norm_weights[c]:.1%})" for c in self.component_explainers)
                 nl_text = f"Hybrid ensemble combines {weights_str}. " + generate_natural_language_explanation(features_list, self.model_name, is_local=True)
                 sample_idx = min(max(0, sample_index), len(eval_df) - 1) if not eval_df.empty else 0
-                sample_row = eval_df.iloc[sample_idx] if not eval_df.empty else {}
-                ts_val = str(sample_row.get("timestamp", sample_idx))
+                ts_val = _extract_sample_timestamp(eval_df, sample_idx) or str(sample_idx)
                 return {
                     "status": "success",
                     "model": self.model_name,
+                    "explanation_type": "local",
                     "method": method_clean,
                     "sample_index": sample_idx,
                     "timestamp": ts_val,
                     "components": list(self.component_explainers.keys()),
                     "weights": norm_weights,
+                    "shap_contributions": local_attributions,
                     "local_attributions": local_attributions,
                     "features": features_list,
+                    "top_positive_contributors": [
+                        {"feature": k, "contribution": round(v, 4)}
+                        for k, v in sorted_items if v > 0
+                    ],
+                    "top_negative_contributors": sorted(
+                        [{"feature": k, "contribution": round(v, 4)} for k, v in sorted_items if v < 0],
+                        key=lambda x: x["contribution"],
+                    ),
                     "natural_language_explanation": nl_text,
                     "explanation_status": "success",
                 }
@@ -214,16 +298,25 @@ class ForecastExplainer:
                 pass
 
         if method_clean == "lime" and self.model_name in ("random_forest", "xgboost", "trend_xgboost") and train_df is not None and not train_df.empty:
-            try:
-                lime_exp = LimeTabularExplainer(self.forecaster, train_df=train_df)
-                res = lime_exp.explain_local(eval_df, sample_index=sample_index)
-                res["model"] = self.model_name
-                res["explanation_status"] = "success"
-                features_list = res.get("features", [])
-                res["natural_language_explanation"] = generate_natural_language_explanation(features_list, self.model_name, is_local=True)
-                return res
-            except Exception:
-                pass
+            max_lime_bg = 2000
+            lime_train_df = train_df.tail(max_lime_bg) if len(train_df) > max_lime_bg else train_df
+            lime_exp = LimeTabularExplainer(self.forecaster, train_df=lime_train_df)
+            res = lime_exp.explain_local(eval_df, sample_index=sample_index)
+            res["model"] = self.model_name
+            res["explanation_status"] = "success"
+            res["background_sample_count"] = len(lime_train_df)
+            features_list = _extract_local_features(res)
+            res["features"] = features_list
+            ts_val = _extract_sample_timestamp(eval_df, sample_index)
+            if ts_val is not None:
+                res["timestamp"] = ts_val
+            res["natural_language_explanation"] = generate_natural_language_explanation(features_list, self.model_name, is_local=True)
+            return res
+
+        if method_clean == "lime":
+            raise ExplainabilityError(
+                f"LIME local explanation requires non-empty training data for model '{self.model_name}'."
+            )
 
         # Fallback local explanation for sequence & hybrid models
         feature_names = getattr(self.forecaster, "feature_names", None) or [c for c in eval_df.columns if c not in ("timestamp", "sales", "demand_mw")]

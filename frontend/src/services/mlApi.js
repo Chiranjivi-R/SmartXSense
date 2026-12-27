@@ -427,23 +427,93 @@ export async function compareModels({ domain, datasetId, target, location, geoFi
   return parseJsonResponse(response);
 }
 
-export async function explainForecast({ domain, model, datasetId, target, location, geoFilters, featuresDir, explanationType = 'global', method = 'shap', accessToken }) {
+export async function explainForecast({
+  domain,
+  model,
+  datasetId,
+  target,
+  location,
+  geoFilters,
+  featuresDir,
+  explanationType = 'global',
+  method = 'shap',
+  sampleIndex,
+  accessToken,
+}) {
   const isDemo = !datasetId || datasetId.startsWith('demo_');
   const targetFeaturesDir = featuresDir || (isDemo ? (DOMAIN_FEATURE_ARTIFACTS[domain] || DOMAIN_FEATURE_ARTIFACTS.retail) : undefined);
+  const body = {
+    domain,
+    model,
+    dataset_id: datasetId,
+    dataset: datasetId,
+    target,
+    location,
+    geo_filters: geoFilters,
+    features_dir: targetFeaturesDir,
+    explanation_type: explanationType,
+    method,
+  };
+  if (sampleIndex !== undefined && sampleIndex !== null && Number.isFinite(Number(sampleIndex))) {
+    body.sample_index = Number(sampleIndex);
+  }
   const response = await fetch(`${API_BASE_URL}/api/v1/explainability/explain`, {
+    method: 'POST',
+    headers: getAuthHeaders(accessToken),
+    body: JSON.stringify(body),
+  });
+  return parseJsonResponse(response);
+}
+
+export async function generateXaiNarrative({
+  domain,
+  model,
+  datasetId,
+  datasetName,
+  datasetHash,
+  target,
+  method = 'shap',
+  explanationType = 'global',
+  viewMode = 'individual',
+  sampleIndex,
+  timestamp,
+  prediction,
+  actualValue,
+  baseValue,
+  intercept,
+  forecastTrend,
+  features,
+  shapContributions,
+  featureImportance,
+  featureAttributions,
+  metrics,
+  accessToken,
+}) {
+  const response = await fetch(`${API_BASE_URL}/api/v1/explainability/narrative`, {
     method: 'POST',
     headers: getAuthHeaders(accessToken),
     body: JSON.stringify({
       domain,
       model,
       dataset_id: datasetId,
-      dataset: datasetId,
+      dataset_name: datasetName,
+      dataset_hash: datasetHash,
       target,
-      location,
-      geo_filters: geoFilters,
-      features_dir: targetFeaturesDir,
-      explanation_type: explanationType,
       method,
+      explanation_type: explanationType,
+      view_mode: viewMode,
+      sample_index: sampleIndex,
+      timestamp,
+      prediction,
+      actual_value: actualValue,
+      base_value: baseValue,
+      intercept,
+      forecast_trend: forecastTrend,
+      features,
+      shap_contributions: shapContributions,
+      feature_importance: featureImportance,
+      feature_attributions: featureAttributions,
+      metrics,
     }),
   });
   return parseJsonResponse(response);

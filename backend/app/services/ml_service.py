@@ -2419,6 +2419,84 @@ def _load_or_train_for_shap(
     return None
 
 
+_XAI_PII_FORBIDDEN_FEATURES = frozenset({
+    "customer_id",
+    "customer_name",
+    "first_name",
+    "last_name",
+    "date_of_birth",
+    "dob",
+    "order_id",
+    "postal_code",
+})
+
+
+def _is_pii_feature_or_rule(label: Any) -> bool:
+    """Return True if a feature name or LIME rule string references a forbidden PII identifier."""
+    import re
+    raw = str(label or "").strip().lower()
+    if not raw:
+        return False
+    normalized = raw.replace(" ", "_")
+    if normalized in _XAI_PII_FORBIDDEN_FEATURES:
+        return True
+    # Word-boundary match for LIME rule strings like "customer_id <= 123.0" or "Customer Name > 5".
+    # Normalize whitespace inside identifier checks while preserving operator boundaries.
+    for tok in _XAI_PII_FORBIDDEN_FEATURES:
+        pattern_tok = r"[\s_]".join(re.escape(part) for part in tok.split("_"))
+        if re.search(rf"(?<![a-z0-9_]){pattern_tok}(?![a-z0-9_])", raw):
+            return True
+    return False
+
+
+def _filter_explanation_pii(explanation: dict[str, Any]) -> int:
+    """Remove forbidden PII/identifier entries from all XAI attribution fields in-place.
+
+    Returns the number of removed items across `features` and `feature_attributions`.
+    """
+    removed_count = 0
+
+    if isinstance(explanation.get("features"), list):
+        raw_feats = explanation["features"]
+        clean_feats = [
+            f for f in raw_feats
+            if isinstance(f, dict) and not _is_pii_feature_or_rule(f.get("feature") or f.get("name"))
+        ]
+        removed_count += len(raw_feats) - len(clean_feats)
+        explanation["features"] = clean_feats
+
+    if isinstance(explanation.get("feature_attributions"), list):
+        raw_attrs = explanation["feature_attributions"]
+        clean_attrs = [
+            item for item in raw_attrs
+            if isinstance(item, dict) and not _is_pii_feature_or_rule(item.get("rule") or item.get("feature") or item.get("name"))
+        ]
+        removed_count += len(raw_attrs) - len(clean_attrs)
+        explanation["feature_attributions"] = clean_attrs
+
+    for dict_key in (
+        "feature_importance",
+        "global_feature_importance",
+        "shap_contributions",
+        "local_attributions",
+        "feature_values",
+    ):
+        if isinstance(explanation.get(dict_key), dict):
+            explanation[dict_key] = {
+                k: v for k, v in explanation[dict_key].items()
+                if not _is_pii_feature_or_rule(k)
+            }
+
+    for list_key in ("top_positive_contributors", "top_negative_contributors"):
+        if isinstance(explanation.get(list_key), list):
+            explanation[list_key] = [
+                item for item in explanation[list_key]
+                if isinstance(item, dict) and not _is_pii_feature_or_rule(item.get("feature") or item.get("name"))
+            ]
+
+    return removed_count
+
+
 def explain_service(payload: dict[str, Any]) -> dict[str, Any]:
 
     """Generate SHAP or LIME explanations for tree-based forecasting models."""
@@ -2447,11 +2525,34 @@ def explain_service(payload: dict[str, Any]) -> dict[str, Any]:
 
     sample_index = int(payload.get("sample_index", 0))
     method = payload.get("method", "shap").lower().strip()
+    if method not in ("shap", "lime"):
+        raise MLError(f"Unsupported explanation method '{method}'. Supported: 'shap', 'lime'", code=400)
+    if method == "lime":
+        if explanation_type != "local":
+            raise MLError("LIME explanations support local explanations only (explanation_type='local').", code=400)
+        if model_name not in ("random_forest", "xgboost", "trend_xgboost"):
+            raise MLError(
+                f"LIME local explanation is not supported for model '{model_name}'. "
+                "Supported models for LIME: ['random_forest', 'xgboost', 'trend_xgboost'].",
+                code=400,
+            )
 
     train_df = pd.read_parquet(features_dir / "train.parquet")
     val_df = pd.read_parquet(features_dir / "validation.parquet")
     if val_df.empty:
         val_df = train_df.tail(min(len(train_df), 100))
+
+    sample_meta: dict[str, Any] = {"sample_count": len(val_df)}
+    if explanation_type == "local" and not val_df.empty:
+        if sample_index < 0 or sample_index >= len(val_df):
+            raise MLError(
+                f"sample_index {sample_index} out of range for validation dataset of size {len(val_df)}.",
+                code=400,
+            )
+        _s_row = val_df.iloc[sample_index]
+        if "timestamp" in val_df.columns and pd.notna(_s_row["timestamp"]):
+            sample_meta["timestamp"] = str(_s_row["timestamp"])
+        sample_meta["sample_index"] = sample_index
 
     # Dynamic target resolution (never assume hardcoded 'sales' or 'demand_mw')
     target_column = payload.get("target") or dataset_ctx.get("target") or DOMAIN_TARGET_MAP.get(domain, "sales")
@@ -2460,6 +2561,14 @@ def explain_service(payload: dict[str, Any]) -> dict[str, Any]:
             if candidate and candidate in train_df.columns:
                 target_column = candidate
                 break
+
+    if explanation_type == "local" and not val_df.empty and target_column in val_df.columns:
+        _actual_raw = val_df.iloc[sample_index][target_column]
+        if pd.notna(_actual_raw):
+            try:
+                sample_meta["actual_value"] = float(_actual_raw)
+            except (TypeError, ValueError):
+                sample_meta["actual_value"] = str(_actual_raw)
 
     try:
         if model_name == "hybrid":
@@ -2540,17 +2649,36 @@ def explain_service(payload: dict[str, Any]) -> dict[str, Any]:
                 norm_weights = {c: round(1.0 / len(component_explainers), 4) for c in component_explainers}
 
             # Linear sum of Shapley values by Additivity Axiom
-            hybrid_attributions = {}
+            hybrid_attributions: dict[str, float] = {}
+            hybrid_base_value = 0.0
+            hybrid_prediction = 0.0
             for comp, expl in component_explainers.items():
                 c_res = expl.explain_global(val_df) if explanation_type == "global" else expl.explain_local(val_df, sample_index=sample_index)
                 w = norm_weights[comp]
-                for item in c_res.get("features", []):
-                    fname = item["feature"]
-                    fimp = float(item["importance"])
-                    hybrid_attributions[fname] = hybrid_attributions.get(fname, 0.0) + (w * fimp)
+                if explanation_type == "local":
+                    hybrid_base_value += w * float(c_res.get("base_value", 0.0))
+                    hybrid_prediction += w * float(c_res.get("prediction", 0.0))
+                    c_contribs = c_res.get("shap_contributions")
+                    if isinstance(c_contribs, dict) and c_contribs:
+                        for fname, fval in c_contribs.items():
+                            hybrid_attributions[fname] = hybrid_attributions.get(fname, 0.0) + (w * float(fval))
+                    else:
+                        for item in c_res.get("features", []):
+                            fname = item["feature"]
+                            fimp = float(item.get("contribution", item.get("importance", 0.0)))
+                            hybrid_attributions[fname] = hybrid_attributions.get(fname, 0.0) + (w * fimp)
+                else:
+                    for item in c_res.get("features", []):
+                        fname = item["feature"]
+                        fimp = float(item["importance"])
+                        hybrid_attributions[fname] = hybrid_attributions.get(fname, 0.0) + (w * fimp)
 
-            sorted_feats = sorted(hybrid_attributions.items(), key=lambda x: x[1], reverse=True)
-            features_list = [{"feature": k, "importance": round(v, 4)} for k, v in sorted_feats]
+            if explanation_type == "local":
+                sorted_feats = sorted(hybrid_attributions.items(), key=lambda x: abs(x[1]), reverse=True)
+                features_list = [{"feature": k, "importance": round(v, 4), "contribution": round(v, 4)} for k, v in sorted_feats]
+            else:
+                sorted_feats = sorted(hybrid_attributions.items(), key=lambda x: x[1], reverse=True)
+                features_list = [{"feature": k, "importance": round(v, 4)} for k, v in sorted_feats]
             feature_imp_map = {k: round(v, 4) for k, v in sorted_feats}
 
             from ml_engine.explainability.forecast_explainer import generate_natural_language_explanation
@@ -2565,7 +2693,7 @@ def explain_service(payload: dict[str, Any]) -> dict[str, Any]:
                 "components": list(component_explainers.keys()),
                 "weights": norm_weights,
                 "feature_importance": feature_imp_map,
-                "global_feature_importance": feature_imp_map,
+                "global_feature_importance": feature_imp_map if explanation_type == "global" else {},
                 "features": features_list,
                 "sample_count": len(val_df),
                 "feature_count": len(features_list),
@@ -2578,6 +2706,25 @@ def explain_service(payload: dict[str, Any]) -> dict[str, Any]:
                 "forbidden_features_count": 0,
                 "consistency_status": "VERIFIED",
             }
+            if explanation_type == "local":
+                explanation.update({
+                    **sample_meta,
+                    "base_value": round(hybrid_base_value, 4),
+                    "prediction": round(hybrid_prediction, 4),
+                    "shap_contributions": feature_imp_map,
+                    "local_attributions": feature_imp_map,
+                    "top_positive_contributors": [
+                        {"feature": k, "contribution": round(v, 4)}
+                        for k, v in sorted_feats if v > 0
+                    ],
+                    "top_negative_contributors": sorted(
+                        [{"feature": k, "contribution": round(v, 4)} for k, v in sorted_feats if v < 0],
+                        key=lambda x: x["contribution"],
+                    ),
+                })
+            removed_pii = _filter_explanation_pii(explanation)
+            explanation["shap_features_count"] = len(explanation.get("features", []))
+            explanation["forbidden_features_count"] = removed_pii
             return explanation
 
         elif model_name in ("random_forest", "xgboost", "trend_xgboost", "lstm", "cnn_lstm"):
@@ -2601,48 +2748,43 @@ def explain_service(payload: dict[str, Any]) -> dict[str, Any]:
             )
         explanation["domain"] = domain
         explanation["dataset_context"] = dataset_ctx
+        if explanation_type == "local":
+            for _mk, _mv in sample_meta.items():
+                if _mk not in explanation or explanation[_mk] is None:
+                    explanation[_mk] = _mv
 
         model_input_features = getattr(forecaster, "feature_names", None) or [c for c in train_df.columns if c not in ("timestamp", target_column)]
-        raw_shap_features = explanation.get("features", [])
-
-        # Filter customer-level PII identifiers from display without failing valid catalog attributes
-        pii_forbidden_set = {"customer_id", "customer_name", "first_name", "last_name", "date_of_birth", "dob", "order_id", "postal_code"}
-        clean_features = [
-            f for f in raw_shap_features
-            if str(f.get("feature") or f.get("name")).lower().replace(" ", "_") not in pii_forbidden_set
-        ]
-        explanation["features"] = clean_features
-        if "feature_importance" in explanation:
-            explanation["feature_importance"] = {
-                k: v for k, v in explanation["feature_importance"].items()
-                if str(k).lower().replace(" ", "_") not in pii_forbidden_set
-            }
+        removed_pii = _filter_explanation_pii(explanation)
 
         explanation["model_features_count"] = len(model_input_features)
-        explanation["shap_features_count"] = len(clean_features)
-        explanation["forbidden_features_count"] = len(raw_shap_features) - len(clean_features)
+        explanation["shap_features_count"] = len(explanation.get("features", []))
+        explanation["forbidden_features_count"] = removed_pii
         explanation["consistency_status"] = "VERIFIED"
 
-        try:
-            from ml_engine.models.forecast_cache import is_demo_dataset, update_forecast_cache_explanation
-            target_ds_id = dataset_ctx.get("dataset_id") or payload.get("dataset_id") or f"demo_{domain}"
-            is_demo = is_demo_dataset(target_ds_id)
-            verified_user_id = None if is_demo else dataset_ctx.get("user_id")
+        # Only cache global SHAP explanations so local SHAP/LIME runs never overwrite global cache.
+        if explanation_type == "global" and method == "shap":
+            try:
+                from ml_engine.models.forecast_cache import is_demo_dataset, update_forecast_cache_explanation
+                target_ds_id = dataset_ctx.get("dataset_id") or payload.get("dataset_id") or f"demo_{domain}"
+                is_demo = is_demo_dataset(target_ds_id)
+                verified_user_id = None if is_demo else dataset_ctx.get("user_id")
 
-            update_forecast_cache_explanation(
-                domain=domain,
-                dataset_id=target_ds_id,
-                explanation=explanation,
-                location=dataset_ctx.get("location") or payload.get("location"),
-                model=model_name,
-                user_id=verified_user_id,
-                artifacts_root=_resolve_artifacts_root(),
-            )
-        except Exception as _exp_cache_exc:
-            logger.debug("Failed to update forecast cache explanation: %s", _exp_cache_exc)
+                update_forecast_cache_explanation(
+                    domain=domain,
+                    dataset_id=target_ds_id,
+                    explanation=explanation,
+                    location=dataset_ctx.get("location") or payload.get("location"),
+                    model=model_name,
+                    user_id=verified_user_id,
+                    artifacts_root=_resolve_artifacts_root(),
+                )
+            except Exception as _exp_cache_exc:
+                logger.debug("Failed to update forecast cache explanation: %s", _exp_cache_exc)
 
         return explanation
 
+    except MLError:
+        raise
     except Exception as exc:
         import logging
         logging.getLogger(__name__).warning("SHAP calculation failed for model %s: %s", model_name, exc, exc_info=True)
@@ -2657,6 +2799,106 @@ def explain_service(payload: dict[str, Any]) -> dict[str, Any]:
             "feature_importance": {},
             "dataset_context": dataset_ctx,
         }
+
+
+def generate_xai_narrative_service(payload: dict[str, Any]) -> dict[str, Any]:
+    """Generate a lightweight AI Narrative directly from supplied attribution data without rerunning forecasting."""
+    if not isinstance(payload, dict):
+        raise MLError("Invalid JSON request body", code=400)
+
+    from .llm_service import generate_xai_narrative
+
+    domain = str(payload.get("domain") or "retail").lower().strip()
+    if domain not in DOMAIN_TARGET_MAP:
+        raise MLError(f"Invalid or missing domain '{domain}'. Supported: {list(DOMAIN_TARGET_MAP.keys())}", code=400)
+
+    model_name = str(payload.get("model") or "random_forest").lower().strip()
+    explanation_type = str(payload.get("explanation_type") or "global").lower().strip()
+    method = str(payload.get("method") or "shap").lower().strip()
+    view_mode = str(payload.get("view_mode") or "individual").lower().strip()
+    if view_mode not in ("individual", "groups"):
+        view_mode = "individual"
+
+    shap_features: list[dict[str, Any]] = []
+    if isinstance(payload.get("features"), list) and payload["features"]:
+        for f in payload["features"]:
+            if not isinstance(f, dict) or not (f.get("feature") or f.get("name")):
+                continue
+            val = float(f.get("contribution", f.get("importance", 0.0)))
+            item: dict[str, Any] = {
+                "feature": str(f.get("feature") or f.get("name")),
+                "importance": val,
+                "contribution": val,
+            }
+            if isinstance(f.get("member_features"), list):
+                item["member_features"] = [
+                    str(m) for m in f["member_features"] if not _is_pii_feature_or_rule(m)
+                ]
+            if isinstance(f.get("share_pct"), (int, float)):
+                item["share_pct"] = round(float(f["share_pct"]), 1)
+            shap_features.append(item)
+    elif isinstance(payload.get("shap_contributions"), dict) and payload["shap_contributions"]:
+        shap_features = [
+            {"feature": str(k), "importance": float(v), "contribution": float(v)}
+            for k, v in sorted(payload["shap_contributions"].items(), key=lambda x: abs(float(x[1])), reverse=True)
+        ]
+    elif isinstance(payload.get("feature_importance"), dict) and payload["feature_importance"]:
+        shap_features = [
+            {"feature": str(k), "importance": float(v), "contribution": float(v)}
+            for k, v in sorted(payload["feature_importance"].items(), key=lambda x: abs(float(x[1])), reverse=True)
+        ]
+    elif isinstance(payload.get("feature_attributions"), list) and payload["feature_attributions"]:
+        shap_features = [
+            {"feature": str(item.get("rule") or item.get("feature") or ""), "importance": float(item.get("weight", 0.0)), "contribution": float(item.get("weight", 0.0))}
+            for item in sorted(payload["feature_attributions"], key=lambda x: abs(float(x.get("weight", 0.0))), reverse=True)
+            if isinstance(item, dict)
+        ]
+
+    shap_features = [
+        f for f in shap_features
+        if not _is_pii_feature_or_rule(f["feature"])
+    ]
+    if not shap_features:
+        raise MLError("At least one non-PII attribution feature is required to generate an AI narrative.", code=400)
+
+    total_abs = sum(abs(float(f.get("importance", 0.0))) for f in shap_features)
+    if total_abs > 0:
+        for f in shap_features:
+            if "share_pct" not in f:
+                f["share_pct"] = round((abs(float(f["importance"])) / total_abs) * 100.0, 1)
+
+    context = {
+        "dataset_id": payload.get("dataset_id") or f"demo_{domain}",
+        "dataset_name": payload.get("dataset_name") or payload.get("dataset_id") or f"{domain.title()} Dataset",
+        "dataset_hash": payload.get("dataset_hash") or "xai_narrative",
+        "domain": domain,
+        "target": payload.get("target") or DOMAIN_TARGET_MAP[domain],
+        "selected_model": model_name,
+        "method": method,
+        "explanation_type": explanation_type,
+        "view_mode": view_mode,
+        "forecast_trend": payload.get("forecast_trend"),
+        "timestamp": payload.get("timestamp"),
+        "prediction": payload.get("prediction"),
+        "actual_value": payload.get("actual_value"),
+        "base_value": payload.get("base_value"),
+        "intercept": payload.get("intercept"),
+        "metrics": payload.get("metrics") if isinstance(payload.get("metrics"), dict) else {},
+        "shap_features": shap_features[:10],
+    }
+
+    llm_result = generate_xai_narrative(context)
+    return {
+        **llm_result,
+        "model": model_name,
+        "domain": domain,
+        "method": method,
+        "explanation_type": explanation_type,
+        "view_mode": view_mode,
+        "sample_index": payload.get("sample_index"),
+        "timestamp": payload.get("timestamp"),
+        "features_used": shap_features[:10],
+    }
 
 
 def list_history_service(
